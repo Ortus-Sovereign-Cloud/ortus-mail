@@ -447,7 +447,10 @@ pub async fn send(instance: &Instance, out: &Outgoing<'_>) -> Result<Sent, Refus
             continue;
         }
         // A colleague whose mailbox is full does not get it; the sender hears.
-        if !store::fits(store, user, signed.len()).await.unwrap_or(true) {
+        if !store::fits_in(instance, user, signed.len())
+            .await
+            .unwrap_or(true)
+        {
             full.push(user.clone());
             continue;
         }

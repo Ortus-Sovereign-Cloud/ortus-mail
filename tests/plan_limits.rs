@@ -47,3 +47,60 @@ fn mail_out_past_the_plan_waits_for_tomorrow() {
         );
     }
 }
+
+/// The workspace's storage (its plan) counts every message kept: once it
+/// is used up, nothing more fits, whatever a person's own quota says.
+#[test]
+fn nothing_more_fits_once_the_workspace_storage_is_used() {
+    use ortus_core::auth::accounts::Role;
+    for (name, instance, _keep) in common::installations() {
+        ortus_core::instance::testing_auth::signed_in(
+            &instance,
+            "olena@ministry.example",
+            Role::Member,
+        );
+        let olena = block_on(ortus_core::auth::accounts::by_email(
+            instance.store.as_ref(),
+            "olena@ministry.example",
+        ))
+        .unwrap()
+        .unwrap()
+        .id;
+        let inbox = block_on(ortus_mail::store::by_role(
+            instance.store.as_ref(),
+            &olena,
+            "inbox",
+        ))
+        .unwrap();
+        let raw = b"From: a@b.example\r\nSubject: x\r\n\r\nhello\r\n";
+        block_on(ortus_mail::store::deliver(
+            &instance,
+            &olena,
+            &inbox.id,
+            raw,
+            &[],
+            None,
+            0,
+        ))
+        .unwrap();
+        let kept = block_on(ortus_core::plans::stored_bytes(&instance));
+        assert!(kept > 0, "{name}: mail counts");
+        assert!(
+            block_on(ortus_mail::store::fits_in(&instance, &olena, 1_000_000)).unwrap(),
+            "{name}"
+        );
+        instance.set_limits(Limits {
+            plan: "free".into(),
+            storage_bytes: Some(kept + 10),
+            ..Limits::default()
+        });
+        assert!(
+            block_on(ortus_mail::store::fits_in(&instance, &olena, 10)).unwrap(),
+            "{name}"
+        );
+        assert!(
+            !block_on(ortus_mail::store::fits_in(&instance, &olena, 11)).unwrap(),
+            "{name}"
+        );
+    }
+}

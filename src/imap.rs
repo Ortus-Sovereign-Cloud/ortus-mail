@@ -1128,8 +1128,8 @@ impl Session {
                     done(&mut out, "NO", "[TOOBIG] That message is too big");
                     return out;
                 }
-                if !store::fits(
-                    self.instance.as_ref().expect(SIGNED_IN).store.as_ref(),
+                if !store::fits_in(
+                    self.instance.as_ref().expect(SIGNED_IN),
                     self.user.as_deref().unwrap_or_default(),
                     message.len(),
                 )

@@ -134,6 +134,17 @@ impl App for Mail {
         ]
     }
 
+    fn stored_bytes<'a>(
+        &'a self,
+        instance: &'a Instance,
+    ) -> ortus_core::storage::BoxFuture<'a, i64> {
+        Box::pin(async move {
+            store::stored_bytes(instance.store.as_ref())
+                .await
+                .unwrap_or(0)
+        })
+    }
+
     // A hosted workspace takes its own <name>.<domain> as a mail domain.
     fn workspace_created<'a>(
         &'a self,

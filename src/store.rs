@@ -1556,6 +1556,26 @@ pub async fn quota_left(store: &dyn AsyncStore, user_id: &str) -> StoreResult<Op
     Ok(Some(quota - usage(store, user_id).await?))
 }
 
+/// Bytes of every message kept (the workspace's mail, for its plan).
+pub async fn stored_bytes(store: &dyn AsyncStore) -> StoreResult<i64> {
+    Ok(store
+        .query(
+            "SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM mail_messages",
+            &[],
+        )
+        .await?
+        .first()
+        .and_then(|r| r.int(0))
+        .unwrap_or(0))
+}
+
+/// Whether `size` more bytes fit in the person's quota and in the
+/// workspace's storage (its plan).
+pub async fn fits_in(instance: &Instance, user_id: &str, size: usize) -> StoreResult<bool> {
+    Ok(fits(instance.store.as_ref(), user_id, size).await?
+        && ortus_core::plans::storage_fits(instance, size as i64).await)
+}
+
 /// Whether `size` more bytes fit in the person's quota.
 pub async fn fits(store: &dyn AsyncStore, user_id: &str, size: usize) -> StoreResult<bool> {
     Ok(quota_left(store, user_id)

@@ -1566,7 +1566,7 @@ async fn store_new(
     if raw.len() > crate::smtp::max_size() {
         return Err(json!({"type": "tooLarge"}));
     }
-    if !store::fits(ctx.store(), &ctx.user.id, raw.len())
+    if !store::fits_in(ctx.instance, &ctx.user.id, raw.len())
         .await
         .map_err(fail)?
     {

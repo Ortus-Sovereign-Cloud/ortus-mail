@@ -795,6 +795,10 @@ impl Session {
             }
             return "250 2.1.5 OK\r\n".into();
         }
+        // The workspace's storage (its plan) is used up: nothing more fits.
+        if !ortus_core::plans::storage_fits(&instance, 1).await {
+            return "452 4.2.2 That mailbox is full\r\n".into();
+        }
         match store::recipient(store, &address).await {
             Ok(Some(user))
                 if store::quota_left(store, &user)
@@ -941,7 +945,7 @@ impl Session {
         });
         let store = instance.store.as_ref();
         for (_, user) in self.to.iter().filter(|(_, u)| u != REPORTS) {
-            if !store::fits(store, user, message.len())
+            if !store::fits_in(&instance, user, message.len())
                 .await
                 .unwrap_or(true)
             {
