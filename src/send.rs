@@ -654,6 +654,67 @@ enum Outcome {
     Temporary(String),
 }
 
+/// The relay outside mail leaves through, when one is set
+/// (`ORTUS_MAIL_RELAY`, host:port, with `ORTUS_MAIL_RELAY_USER` and
+/// `ORTUS_MAIL_RELAY_PASSWORD`): a provider with a sending reputation,
+/// shared by every workspace of hosted Ortus. TLS is required (port 465
+/// from the start, otherwise STARTTLS) and verified; only a relay on this
+/// machine may go without it (`ORTUS_MAIL_RELAY_TLS=none`, for tests).
+struct Relay {
+    host: String,
+    port: u16,
+    user: Option<String>,
+    password: Option<String>,
+    plain: bool,
+}
+
+fn relay() -> Option<Relay> {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let address = var("ORTUS_MAIL_RELAY")?;
+    let (host, port) = address.rsplit_once(':')?;
+    let port = port.parse().ok()?;
+    let plain = var("ORTUS_MAIL_RELAY_TLS").is_some_and(|v| v == "none")
+        && matches!(host, "127.0.0.1" | "localhost" | "::1");
+    Some(Relay {
+        host: host.to_string(),
+        port,
+        user: var("ORTUS_MAIL_RELAY_USER"),
+        password: var("ORTUS_MAIL_RELAY_PASSWORD"),
+        plain,
+    })
+}
+
+/// Hands a message to the relay.
+async fn try_relay(relay: &Relay, hello: &str, envelope: &Envelope, raw: &[u8]) -> Outcome {
+    let builder = if relay.plain {
+        Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
+            &relay.host,
+        ))
+    } else if relay.port == 465 {
+        AsyncSmtpTransport::<Tokio1Executor>::relay(&relay.host)
+    } else {
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&relay.host)
+    };
+    let mut builder = match builder {
+        Ok(builder) => builder
+            .port(relay.port)
+            .hello_name(ClientId::Domain(hello.to_string()))
+            .timeout(Some(std::time::Duration::from_secs(60))),
+        Err(e) => return Outcome::Temporary(format!("the relay: {e}")),
+    };
+    if let (Some(user), Some(password)) = (&relay.user, &relay.password) {
+        builder = builder.credentials(lettre::transport::smtp::authentication::Credentials::new(
+            user.clone(),
+            password.clone(),
+        ));
+    }
+    match builder.build().send_raw(envelope, raw).await {
+        Ok(_) => Outcome::Delivered,
+        Err(e) if e.is_permanent() => Outcome::Permanent(e.to_string()),
+        Err(e) => Outcome::Temporary(e.to_string()),
+    }
+}
+
 async fn try_deliver(
     host: &str,
     ip: IpAddr,
@@ -852,6 +913,38 @@ pub async fn deliver(instance: Arc<Instance>, job: &Job) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let hello = crate::domains::Hosts::of(&instance).mail;
+    // Through the relay, when there is one: it finds the servers itself.
+    if let Some(relay) = relay() {
+        ortus_core::outbound::note(instance.store.as_ref(), "mail", &relay.host).await;
+        return match try_relay(&relay, &hello, &envelope, &raw).await {
+            Outcome::Delivered => {
+                record_at(&instance, &delivery, "sent", None, Some(&relay.host)).await;
+                Ok(())
+            }
+            Outcome::Permanent(e) => {
+                record_at(&instance, &delivery, "bounced", Some(&e), Some(&relay.host)).await;
+                tell(&instance, &delivery, "bounced", &e).await;
+                bounce(&instance, &delivery, &e).await;
+                Ok(())
+            }
+            Outcome::Temporary(e) if last_try => {
+                record(&instance, &delivery, "bounced", Some(&e)).await;
+                tell(&instance, &delivery, "bounced", &e).await;
+                bounce(
+                    &instance,
+                    &delivery,
+                    &format!("the relay did not take it for days: {e}"),
+                )
+                .await;
+                Ok(())
+            }
+            Outcome::Temporary(e) => {
+                record(&instance, &delivery, "deferred", Some(&e)).await;
+                tell(&instance, &delivery, "delayed", &e).await;
+                Err(e)
+            }
+        };
+    }
     let servers = match exchangers(&delivery.domain).await {
         Ok(servers) => servers,
         Err(e) if last_try => {
