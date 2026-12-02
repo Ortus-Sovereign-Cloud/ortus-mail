@@ -43,9 +43,25 @@ type Reader = BufReader<Box<dyn Stream>>;
 /// The role task: IMAP on 143 (STARTTLS), and 993 (TLS) with a certificate.
 pub fn run(
     instance: Arc<Instance>,
-    mut stop: ortus_core::app::Stop,
+    stop: ortus_core::app::Stop,
 ) -> ortus_core::storage::BoxFuture<'static, Result<(), String>> {
-    Box::pin(async move {
+    Box::pin(listen(crate::smtp::Target::One(instance), stop))
+}
+
+/// The hosted task: one pair of IMAP listeners for every workspace (the
+/// sign-in's address names it).
+pub fn run_hosted(
+    finder: Arc<dyn ortus_core::app::Finder>,
+    stop: ortus_core::app::Stop,
+) -> ortus_core::storage::BoxFuture<'static, Result<(), String>> {
+    Box::pin(listen(crate::smtp::Target::Many(finder), stop))
+}
+
+async fn listen(
+    target: crate::smtp::Target,
+    mut stop: ortus_core::app::Stop,
+) -> Result<(), String> {
+    {
         let tls = crate::smtp::tls_config();
         let plain = std::env::var("ORTUS_IMAP_LISTEN").unwrap_or_else(|_| "0.0.0.0:143".into());
         let listener = TcpListener::bind(&plain)
@@ -59,18 +75,34 @@ pub fn run(
                 .await
                 .map_err(|e| format!("IMAP on {secure}: {e}"))?;
             println!("ortus: mail: IMAP with TLS on {secure}");
-            let (instance2, mut stop2) = (Arc::clone(&instance), stop.clone());
+            let (target2, mut stop2) = (target.clone(), stop.clone());
             tokio::spawn(async move {
-                let _ = serve(instance2, tls_listener, &mut stop2, true).await;
+                let _ = serve_target(target2, tls_listener, &mut stop2, true).await;
             });
         }
-        serve(instance, listener, &mut stop, false).await
-    })
+        serve_target(target, listener, &mut stop, false).await
+    }
 }
 
 /// Accepts IMAP connections until `stop` turns true; `implicit_tls` for 993.
 pub async fn serve(
     instance: Arc<Instance>,
+    listener: TcpListener,
+    stop: &mut ortus_core::app::Stop,
+    implicit_tls: bool,
+) -> Result<(), String> {
+    serve_target(
+        crate::smtp::Target::One(instance),
+        listener,
+        stop,
+        implicit_tls,
+    )
+    .await
+}
+
+/// As [`serve`], for one installation or every hosted workspace.
+pub async fn serve_target(
+    target: crate::smtp::Target,
     listener: TcpListener,
     stop: &mut ortus_core::app::Stop,
     implicit_tls: bool,
@@ -88,11 +120,11 @@ pub async fn serve(
                 };
                 let Ok(permit) = Arc::clone(&open).try_acquire_owned() else { continue };
                 let Some(slot) = crate::smtp::Slot::take(&per_address, peer.ip(), PER_ADDRESS) else { continue };
-                let (instance, tls) = (Arc::clone(&instance), tls.clone());
+                let (target, tls) = (target.clone(), tls.clone());
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _slot = slot;
-                    if let Err(e) = Session::new(instance, peer, tls).run(socket, implicit_tls).await {
+                    if let Err(e) = Session::new(&target, peer, tls).run(socket, implicit_tls).await {
                         if !e.contains("went away") && !e.contains("close_notify") {
                             eprintln!("ortus: mail: IMAP from {peer}: {e}");
                         }
@@ -603,8 +635,15 @@ struct Selected {
     modseq: i64,
 }
 
+/// Every command that reads a person's mail comes after sign-in, which
+/// sets the session's installation.
+const SIGNED_IN: &str = "an IMAP command after sign-in";
+
 struct Session {
-    instance: Arc<Instance>,
+    /// The installation: known from the start for one of its own; in
+    /// hosted Ortus, the workspace the sign-in's address names.
+    instance: Option<Arc<Instance>>,
+    finder: Option<Arc<dyn ortus_core::app::Finder>>,
     peer: SocketAddr,
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     secure: bool,
@@ -665,12 +704,17 @@ fn matches_pattern(pattern: &str, name: &str) -> bool {
 
 impl Session {
     fn new(
-        instance: Arc<Instance>,
+        target: &crate::smtp::Target,
         peer: SocketAddr,
         tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     ) -> Self {
+        let (instance, finder) = match target {
+            crate::smtp::Target::One(instance) => (Some(Arc::clone(instance)), None),
+            crate::smtp::Target::Many(finder) => (None, Some(Arc::clone(finder))),
+        };
         Self {
             instance,
+            finder,
             peer,
             tls,
             secure: false,
@@ -834,8 +878,16 @@ impl Session {
         }
     }
 
+    /// Hosted: tells the program this session still uses its workspace.
+    fn in_use(&self) {
+        if let (Some(finder), Some(instance)) = (&self.finder, &self.instance) {
+            finder.in_use(instance);
+        }
+    }
+
     /// Runs one command; answers everything to send, ending with the tagged line.
     async fn command(&mut self, tag: &str, verb: &str, args: &[Token], uid: bool) -> Vec<u8> {
+        self.in_use();
         let mut out = Vec::new();
         let done = |out: &mut Vec<u8>, status: &str, text: &str| {
             out.extend(format!("{tag} {status} {text}\r\n").into_bytes())
@@ -927,7 +979,7 @@ impl Session {
                     done(&mut out, "NO", "[NONEXISTENT] No such mailbox");
                     return out;
                 };
-                let store = self.instance.store.as_ref();
+                let store = self.instance.as_ref().expect(SIGNED_IN).store.as_ref();
                 let entries = store::entries(store, &mailbox.id, 0, i64::MAX)
                     .await
                     .unwrap_or_default();
@@ -965,7 +1017,7 @@ impl Session {
                     done(&mut out, "NO", "[NONEXISTENT] No such mailbox");
                     return out;
                 };
-                let store = self.instance.store.as_ref();
+                let store = self.instance.as_ref().expect(SIGNED_IN).store.as_ref();
                 let entries = store::entries(store, &mailbox.id, 0, i64::MAX)
                     .await
                     .unwrap_or_default();
@@ -1003,7 +1055,7 @@ impl Session {
             "CREATE" => {
                 let name = args.first().map(Token::text).unwrap_or_default();
                 let made = store::create_mailbox(
-                    self.instance.store.as_ref(),
+                    self.instance.as_ref().expect(SIGNED_IN).store.as_ref(),
                     self.user.as_deref().unwrap_or_default(),
                     &name,
                 )
@@ -1019,7 +1071,7 @@ impl Session {
             "DELETE" => {
                 let name = args.first().map(Token::text).unwrap_or_default();
                 let gone = store::delete_mailbox(
-                    self.instance.store.as_ref(),
+                    self.instance.as_ref().expect(SIGNED_IN).store.as_ref(),
                     self.user.as_deref().unwrap_or_default(),
                     &name,
                 )
@@ -1037,7 +1089,7 @@ impl Session {
                     args.get(1).map(Token::text).unwrap_or_default(),
                 );
                 let renamed = store::rename_mailbox(
-                    self.instance.store.as_ref(),
+                    self.instance.as_ref().expect(SIGNED_IN).store.as_ref(),
                     self.user.as_deref().unwrap_or_default(),
                     &from,
                     &to,
@@ -1077,7 +1129,7 @@ impl Session {
                     return out;
                 }
                 if !store::fits(
-                    self.instance.store.as_ref(),
+                    self.instance.as_ref().expect(SIGNED_IN).store.as_ref(),
                     self.user.as_deref().unwrap_or_default(),
                     message.len(),
                 )
@@ -1088,7 +1140,7 @@ impl Session {
                     return out;
                 }
                 match store::deliver(
-                    &self.instance,
+                    self.instance.as_ref().expect(SIGNED_IN),
                     self.user.as_deref().unwrap_or_default(),
                     &mailbox.id,
                     &message,
@@ -1210,7 +1262,41 @@ impl Session {
     }
 
     async fn sign_in(&mut self, out: &mut Vec<u8>, tag: &str, user: &str, password: &str) {
-        match ortus_core::auth::app_passwords::authenticate(&self.instance, user, password, &self.peer.ip().to_string()).await {
+        if let Some(finder) = self.finder.clone() {
+            // Hosted: the address names the workspace.
+            let domain = user
+                .rsplit_once('@')
+                .map(|(_, d)| d)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            match finder.by_domain(&domain).await {
+                Ok(Some(found)) => self.instance = Some(found),
+                Ok(None) => {
+                    out.extend(format!("{tag} NO [AUTHENTICATIONFAILED] That address and app password do not match\r\n").into_bytes());
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("ortus: mail: IMAP: finding the workspace of {domain}: {e}");
+                    out.extend(format!("{tag} NO [UNAVAILABLE] Try again later\r\n").into_bytes());
+                    return;
+                }
+            }
+        }
+        let Some(instance) = self.instance.clone() else {
+            out.extend(format!("{tag} NO [UNAVAILABLE] Try again later\r\n").into_bytes());
+            return;
+        };
+        let result = ortus_core::auth::app_passwords::authenticate(
+            &instance,
+            user,
+            password,
+            &self.peer.ip().to_string(),
+        )
+        .await;
+        if result.is_err() && self.finder.is_some() {
+            self.instance = None;
+        }
+        match result {
             Ok(account) => {
                 self.user = Some(account.id);
                 out.extend(format!("{tag} OK [CAPABILITY {}] Signed in\r\n", self.capabilities()).into_bytes());
@@ -1222,7 +1308,7 @@ impl Session {
 
     async fn mailboxes(&self) -> Vec<Mailbox> {
         store::mailboxes(
-            self.instance.store.as_ref(),
+            self.instance.as_ref().expect(SIGNED_IN).store.as_ref(),
             self.user.as_deref().unwrap_or_default(),
         )
         .await
@@ -1285,7 +1371,7 @@ impl Session {
         let selected = self.selected.as_ref().ok_or("no mailbox")?;
         let (mailbox, read_only) = (selected.mailbox.id.clone(), selected.read_only);
         let user = self.user.clone().unwrap_or_default();
-        let store = self.instance.store.as_ref();
+        let store = self.instance.as_ref().expect(SIGNED_IN).store.as_ref();
         let mut out = Vec::new();
         for (seq, message_uid) in self.resolve(set, uid) {
             let Some(entry) = store::entry_by_uid(store, &mailbox, message_uid)
@@ -1301,10 +1387,14 @@ impl Session {
                     || w == "ENVELOPE"
             });
             let raw = if needs_raw {
-                store::raw(&self.instance, &user, &entry.message)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .unwrap_or_default()
+                store::raw(
+                    self.instance.as_ref().expect(SIGNED_IN),
+                    &user,
+                    &entry.message,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -1416,7 +1506,7 @@ impl Session {
             .as_ref()
             .map(|s| s.mailbox.id.clone())
             .unwrap_or_default();
-        let store = self.instance.store.as_ref();
+        let store = self.instance.as_ref().expect(SIGNED_IN).store.as_ref();
         let mut out = Vec::new();
         for (seq, message_uid) in self.resolve(set, uid) {
             let Ok(Some(entry)) = store::entry_by_uid(store, &mailbox, message_uid).await else {
@@ -1479,7 +1569,7 @@ impl Session {
             .as_ref()
             .map(|s| s.mailbox.id.clone())
             .unwrap_or_default();
-        let store = self.instance.store.as_ref();
+        let store = self.instance.as_ref().expect(SIGNED_IN).store.as_ref();
         let (mut from, mut to) = (Vec::new(), Vec::new());
         let picked = self.resolve(set, uid);
         for (_, message_uid) in &picked {
@@ -1528,9 +1618,13 @@ impl Session {
         let mut gone = Vec::new();
         for (i, u) in selected.uids.iter().enumerate().rev() {
             if contains(ranges, *u)
-                && store::expunge(&self.instance, &selected.mailbox.id, *u)
-                    .await
-                    .unwrap_or(false)
+                && store::expunge(
+                    self.instance.as_ref().expect(SIGNED_IN),
+                    &selected.mailbox.id,
+                    *u,
+                )
+                .await
+                .unwrap_or(false)
             {
                 out.extend(format!("* {} EXPUNGE\r\n", i + 1).into_bytes());
                 gone.push(*u);
@@ -1548,7 +1642,7 @@ impl Session {
             return Vec::new();
         }
         let entries = store::entries(
-            self.instance.store.as_ref(),
+            self.instance.as_ref().expect(SIGNED_IN).store.as_ref(),
             &selected.mailbox.id,
             0,
             i64::MAX,
@@ -1573,7 +1667,7 @@ impl Session {
         let Some(selected) = &mut self.selected else {
             return Vec::new();
         };
-        let store = self.instance.store.as_ref();
+        let store = self.instance.as_ref().expect(SIGNED_IN).store.as_ref();
         let now = store::uids(store, &selected.mailbox.id)
             .await
             .unwrap_or_default();
@@ -1647,6 +1741,7 @@ impl Session {
                 }
                 Ok(Err(e)) => return Err(e.to_string()),
                 Err(_) => {
+                    self.in_use();
                     let changes = self.changes().await;
                     if !changes.is_empty() {
                         send(reader, &changes).await?;
@@ -1662,7 +1757,7 @@ impl Session {
         let Some(selected) = &self.selected else {
             return Vec::new();
         };
-        let store = self.instance.store.as_ref();
+        let store = self.instance.as_ref().expect(SIGNED_IN).store.as_ref();
         let entries: std::collections::HashMap<i64, store::Entry> =
             store::entries(store, &selected.mailbox.id, 0, i64::MAX)
                 .await
@@ -1691,11 +1786,15 @@ impl Session {
             let seq = i as i64 + 1;
             let raw = if needs_raw {
                 String::from_utf8_lossy(
-                    &store::raw(&self.instance, &user, &entry.message)
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default(),
+                    &store::raw(
+                        self.instance.as_ref().expect(SIGNED_IN),
+                        &user,
+                        &entry.message,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
                 )
                 .to_ascii_lowercase()
             } else {

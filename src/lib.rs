@@ -126,6 +126,11 @@ impl App for Mail {
                 name: "submission",
                 run: smtp::run_submission_hosted,
             },
+            ortus_core::app::HostedTask {
+                role: ortus_core::config::Role::Mail,
+                name: "imap",
+                run: imap::run_hosted,
+            },
         ]
     }
 
