@@ -176,25 +176,48 @@ fn tls() -> Option<Arc<tokio_rustls::rustls::ServerConfig>> {
 /// The role task: listens until told to stop.
 pub fn run(
     instance: Arc<Instance>,
-    mut stop: ortus_core::app::Stop,
+    stop: ortus_core::app::Stop,
 ) -> ortus_core::storage::BoxFuture<'static, Result<(), String>> {
-    Box::pin(async move {
-        let address = std::env::var("ORTUS_SMTP_LISTEN").unwrap_or_else(|_| "0.0.0.0:25".into());
-        let listener = TcpListener::bind(&address)
-            .await
-            .map_err(|e| format!("SMTP on {address}: {e}"))?;
-        println!("ortus: mail: SMTP on {address}");
-        serve(instance, listener, &mut stop).await
-    })
+    Box::pin(receive_on(Target::One(instance), stop))
+}
+
+/// The hosted task: one SMTP listener for every workspace.
+pub fn run_hosted(
+    finder: Arc<dyn ortus_core::app::Finder>,
+    stop: ortus_core::app::Stop,
+) -> ortus_core::storage::BoxFuture<'static, Result<(), String>> {
+    Box::pin(receive_on(Target::Many(finder), stop))
+}
+
+async fn receive_on(target: Target, mut stop: ortus_core::app::Stop) -> Result<(), String> {
+    let address = std::env::var("ORTUS_SMTP_LISTEN").unwrap_or_else(|_| "0.0.0.0:25".into());
+    let listener = TcpListener::bind(&address)
+        .await
+        .map_err(|e| format!("SMTP on {address}: {e}"))?;
+    println!("ortus: mail: SMTP on {address}");
+    serve_target(target, listener, &mut stop, Mode::Receive).await
 }
 
 /// The submission listeners for signed-in apps: 587 (STARTTLS), and 465
 /// (TLS from the start) when a certificate is set.
 pub fn run_submission(
     instance: Arc<Instance>,
-    mut stop: ortus_core::app::Stop,
+    stop: ortus_core::app::Stop,
 ) -> ortus_core::storage::BoxFuture<'static, Result<(), String>> {
-    Box::pin(async move {
+    Box::pin(submission_on(Target::One(instance), stop))
+}
+
+/// The hosted task: one pair of submission listeners for every
+/// workspace (the sign-in's address names it).
+pub fn run_submission_hosted(
+    finder: Arc<dyn ortus_core::app::Finder>,
+    stop: ortus_core::app::Stop,
+) -> ortus_core::storage::BoxFuture<'static, Result<(), String>> {
+    Box::pin(submission_on(Target::Many(finder), stop))
+}
+
+async fn submission_on(target: Target, mut stop: ortus_core::app::Stop) -> Result<(), String> {
+    {
         let starttls =
             std::env::var("ORTUS_SUBMISSION_LISTEN").unwrap_or_else(|_| "0.0.0.0:587".into());
         let listener = TcpListener::bind(&starttls)
@@ -208,10 +231,10 @@ pub fn run_submission(
                 .await
                 .map_err(|e| format!("submission on {implicit}: {e}"))?;
             println!("ortus: mail: submission with TLS on {implicit}");
-            let (instance2, mut stop2) = (Arc::clone(&instance), stop.clone());
+            let (target2, mut stop2) = (target.clone(), stop.clone());
             tokio::spawn(async move {
-                if let Err(e) = serve_as(
-                    instance2,
+                if let Err(e) = serve_target(
+                    target2,
                     tls_listener,
                     &mut stop2,
                     Mode::Submission { implicit_tls: true },
@@ -222,8 +245,8 @@ pub fn run_submission(
                 }
             });
         }
-        serve_as(
-            instance,
+        serve_target(
+            target,
             listener,
             &mut stop,
             Mode::Submission {
@@ -231,7 +254,7 @@ pub fn run_submission(
             },
         )
         .await
-    })
+    }
 }
 
 /// Accepts connections on `listener` until `stop` turns true.
@@ -246,6 +269,16 @@ pub async fn serve(
 /// Accepts connections for `mode` on `listener` until `stop` turns true.
 pub async fn serve_as(
     instance: Arc<Instance>,
+    listener: TcpListener,
+    stop: &mut ortus_core::app::Stop,
+    mode: Mode,
+) -> Result<(), String> {
+    serve_target(Target::One(instance), listener, stop, mode).await
+}
+
+/// As [`serve_as`], for one installation or every hosted workspace.
+pub async fn serve_target(
+    target: Target,
     listener: TcpListener,
     stop: &mut ortus_core::app::Stop,
     mode: Mode,
@@ -268,11 +301,11 @@ pub async fn serve_as(
                 // At most PER_ADDRESS connections from one address, so one
                 // sender cannot hold every slot.
                 let Some(slot) = Slot::take(&per_address, peer.ip(), PER_ADDRESS) else { continue };
-                let (instance, authenticator, tls) = (Arc::clone(&instance), Arc::clone(&authenticator), tls.clone());
+                let (target, authenticator, tls) = (target.clone(), Arc::clone(&authenticator), tls.clone());
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _slot = slot;
-                    let session = Session::new(instance, authenticator, peer, tls.is_some(), mode);
+                    let session = Session::new(&target, authenticator, peer, tls.is_some(), mode);
                     if let Err(e) = session.run(socket, tls).await {
                         eprintln!("ortus: mail: SMTP from {peer}: {e}");
                     }
@@ -281,6 +314,14 @@ pub async fn serve_as(
             _ = stop.changed() => return Ok(()),
         }
     }
+}
+
+/// Whom a listener serves: one installation, or (hosted Ortus) every
+/// workspace, found per message.
+#[derive(Clone)]
+pub enum Target {
+    One(Arc<Instance>),
+    Many(Arc<dyn ortus_core::app::Finder>),
 }
 
 /// What a listener is for.
@@ -296,7 +337,11 @@ trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 struct Session {
-    instance: Arc<Instance>,
+    /// The installation the message is for: known from the start for an
+    /// installation of its own; in hosted Ortus found from the first
+    /// recipient (receiving) or the sign-in (submission).
+    instance: Option<Arc<Instance>>,
+    finder: Option<Arc<dyn ortus_core::app::Finder>>,
     authenticator: Arc<MessageAuthenticator>,
     peer: SocketAddr,
     host: String,
@@ -335,15 +380,23 @@ fn valid_address(address: &str) -> bool {
 
 impl Session {
     fn new(
-        instance: Arc<Instance>,
+        target: &Target,
         authenticator: Arc<MessageAuthenticator>,
         peer: SocketAddr,
         tls_offered: bool,
         mode: Mode,
     ) -> Self {
-        let host = crate::domains::Hosts::of(&instance).mail;
+        let (instance, finder, host) = match target {
+            Target::One(instance) => (
+                Some(Arc::clone(instance)),
+                None,
+                crate::domains::Hosts::of(instance).mail,
+            ),
+            Target::Many(finder) => (None, Some(Arc::clone(finder)), finder.mail_host()),
+        };
         Self {
             instance,
+            finder,
             authenticator,
             peer,
             host,
@@ -362,6 +415,40 @@ impl Session {
         self.from = None;
         self.to.clear();
         self.forwarded = Forwarded::default();
+        // Hosted, receiving: the next message may be for another workspace.
+        if self.finder.is_some() && matches!(self.mode, Mode::Receive) {
+            self.instance = None;
+        }
+    }
+
+    /// Hosted: the workspace of `domain` becomes this message's (or this
+    /// sign-in's). `Err` is the reply when it cannot.
+    async fn pick(&mut self, domain: &str) -> Result<Arc<Instance>, String> {
+        let Some(finder) = self.finder.clone() else {
+            return self
+                .instance
+                .clone()
+                .ok_or_else(|| "451 4.3.0 Try again later\r\n".to_string());
+        };
+        let found = match finder.by_domain(&domain.to_ascii_lowercase()).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return Err("550 5.7.1 Not a domain of ours; no relaying\r\n".into()),
+            Err(e) => {
+                eprintln!("ortus: mail: finding the workspace of {domain}: {e}");
+                return Err("451 4.3.0 Try again later\r\n".into());
+            }
+        };
+        match &self.instance {
+            Some(current) if current.config.data_dir != found.config.data_dir => {
+                // One workspace per message: the sender sends the rest again.
+                Err("452 4.5.3 One workspace per message; send to this one separately\r\n".into())
+            }
+            Some(current) => Ok(Arc::clone(current)),
+            None => {
+                self.instance = Some(Arc::clone(&found));
+                Ok(found)
+            }
+        }
     }
 
     async fn run(
@@ -563,14 +650,30 @@ impl Session {
             }
             _ => return Ok("504 5.5.4 PLAIN or LOGIN\r\n".into()),
         };
-        match ortus_core::auth::app_passwords::authenticate(
-            &self.instance,
+        let domain = user
+            .rsplit_once('@')
+            .map(|(_, d)| d.to_string())
+            .unwrap_or_default();
+        let instance = match self.pick(&domain).await {
+            Ok(instance) => instance,
+            // An unknown workspace answers as a wrong password does.
+            Err(reply) if reply.starts_with("550") => {
+                return Ok("535 5.7.8 That address and app password do not match\r\n".into())
+            }
+            Err(reply) => return Ok(reply),
+        };
+        let result = ortus_core::auth::app_passwords::authenticate(
+            &instance,
             &user,
             &password,
             &self.peer.ip().to_string(),
         )
-        .await
-        {
+        .await;
+        if result.is_err() && self.finder.is_some() {
+            // Hosted: a failed sign-in leaves no workspace chosen.
+            self.instance = None;
+        }
+        match result {
             Ok(user) => {
                 self.user = Some(user.id);
                 Ok("235 2.7.0 Signed in\r\n".into())
@@ -586,7 +689,9 @@ impl Session {
 
     /// A message from a signed-in app: sent as the web would send it.
     async fn submit(&mut self, message: Vec<u8>) -> String {
-        let (Some(user), Some(from)) = (self.user.clone(), self.from.clone()) else {
+        let (Some(user), Some(from), Some(instance)) =
+            (self.user.clone(), self.from.clone(), self.instance.clone())
+        else {
             return "530 5.7.0 Sign in first\r\n".into();
         };
         let to: Vec<String> = self.to.iter().map(|(address, _)| address.clone()).collect();
@@ -600,7 +705,7 @@ impl Session {
             label: None,
             reason: None,
         };
-        match crate::send::send(&self.instance, &out).await {
+        match crate::send::send(&instance, &out).await {
             Ok(_) => "250 2.0.0 OK sent\r\n".into(),
             Err(crate::send::Refused::NotYourAddress) => {
                 "553 5.7.1 That is not your address\r\n".into()
@@ -675,8 +780,12 @@ impl Session {
             }
             return "250 2.1.5 OK\r\n".into();
         }
-        let store = self.instance.store.as_ref();
         let (local, domain) = address.rsplit_once('@').unwrap_or_default();
+        let instance = match self.pick(domain).await {
+            Ok(instance) => instance,
+            Err(reply) => return reply,
+        };
+        let store = instance.store.as_ref();
         if crate::reports::REPORT_ADDRESSES.contains(&local)
             && store::is_our_domain(store, domain).await.unwrap_or(false)
         {
@@ -716,6 +825,9 @@ impl Session {
 
     /// Checks and delivers one message; answers the reply line.
     async fn receive(&mut self, message: Vec<u8>) -> String {
+        let Some(instance) = self.instance.clone() else {
+            return "503 5.5.1 RCPT first\r\n".into();
+        };
         // Behind a trusted relay, the sender it names.
         let ip: IpAddr = self.forwarded.ip.unwrap_or(self.peer.ip());
         let from = self.from.clone().unwrap_or_default();
@@ -766,7 +878,7 @@ impl Session {
             .unwrap_or_default();
         if failed
             && !claimed.is_empty()
-            && store::is_our_domain(self.instance.store.as_ref(), claimed)
+            && store::is_our_domain(instance.store.as_ref(), claimed)
                 .await
                 .unwrap_or(false)
         {
@@ -826,7 +938,7 @@ impl Session {
             "ip": ip.to_string(),
             "tls": self.secure,
         });
-        let store = self.instance.store.as_ref();
+        let store = instance.store.as_ref();
         for (_, user) in self.to.iter().filter(|(_, u)| u != REPORTS) {
             if !store::fits(store, user, message.len())
                 .await
@@ -850,7 +962,7 @@ impl Session {
                         .rsplit_once('@')
                         .map(|(_, d)| d.to_ascii_lowercase())
                         .unwrap_or_default();
-                    let (instance, message) = (Arc::clone(&self.instance), message.clone());
+                    let (instance, message) = (Arc::clone(&instance), message.clone());
                     tokio::spawn(async move {
                         if let Err(e) = crate::reports::take(&instance, &message, &reporter).await {
                             eprintln!("ortus: mail: a report: {e}");
@@ -875,7 +987,7 @@ impl Session {
             let mut copy = mine.header().into_bytes();
             copy.extend_from_slice(&stored);
             match store::deliver(
-                &self.instance,
+                &instance,
                 user,
                 &mailbox.id,
                 &copy,
@@ -887,7 +999,7 @@ impl Session {
             {
                 Ok(delivered) => {
                     if role == "inbox" {
-                        store::tell_new(&self.instance, user, &delivered.message).await;
+                        store::tell_new(&instance, user, &delivered.message).await;
                     }
                     stored_for.push((user.clone(), delivered.message))
                 }
@@ -900,7 +1012,7 @@ impl Session {
         }
         if not_stored {
             for (user, message) in stored_for {
-                let _ = store::remove_message(&self.instance, &user, &message).await;
+                let _ = store::remove_message(&instance, &user, &message).await;
             }
             return "451 4.3.0 Could not store the message; try again later\r\n".into();
         }
@@ -910,11 +1022,8 @@ impl Session {
             && crate::invites::calendar_part(&message).is_some()
         {
             for (user, _) in stored_for {
-                let (instance, sender, raw) = (
-                    Arc::clone(&self.instance),
-                    header_from.clone(),
-                    message.clone(),
-                );
+                let (instance, sender, raw) =
+                    (Arc::clone(&instance), header_from.clone(), message.clone());
                 tokio::spawn(async move {
                     crate::invites::process(&instance, &user, &sender, &raw).await
                 });

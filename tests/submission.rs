@@ -243,3 +243,179 @@ fn pipelined_commands_are_all_answered() {
         "{replies:?}"
     );
 }
+
+/// Hosted Ortus: one submission listener for every workspace. The sign-in
+/// address names the workspace; a password of one workspace never signs
+/// in to another, and what is sent stays in the signed-in workspace.
+#[test]
+fn hosted_submission_signs_in_to_the_workspace_the_address_names() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dns = Dns::start();
+    let dir = common::dir();
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["mail.ministry.example".into()]).unwrap();
+    std::fs::write(dir.0.join("cert.pem"), certified.cert.pem()).unwrap();
+    std::fs::write(dir.0.join("key.pem"), certified.signing_key.serialize_pem()).unwrap();
+    unsafe {
+        std::env::set_var("ORTUS_DNS_SERVERS", dns.addr.to_string());
+        std::env::set_var("ORTUS_MAIL_TLS_CERT", dir.0.join("cert.pem"));
+        std::env::set_var("ORTUS_MAIL_TLS_KEY", dir.0.join("key.pem"));
+        std::env::set_var("ORTUS_MAIL_HOSTNAME", "mail.ministry.example");
+    }
+    let root = dir.0.join("hosted");
+    let data = root.to_string_lossy().to_string();
+    let base = ortus_core::config::Config::load(None, &|name| match name {
+        "ORTUS_DATA_DIR" => Some(data.clone()),
+        "ORTUS_APPS_OFF" => Some("none".into()),
+        _ => None,
+    })
+    .unwrap();
+    let settings = ortus_core::hosted::Settings {
+        root,
+        domain: "ortus.test".into(),
+        scheme: "http".into(),
+    };
+    let workspaces = block_on(ortus_core::hosted::Workspaces::new(
+        base,
+        settings,
+        ortus_mail::apps(),
+    ))
+    .unwrap();
+    let (_, alpha) = block_on(workspaces.create("alpha", 0)).unwrap();
+    let (_, beta) = block_on(workspaces.create("beta", 0)).unwrap();
+    let mut alpha_token = String::new();
+    for (instance, domain) in [(&alpha, "alpha.ortus.test"), (&beta, "beta.ortus.test")] {
+        let token = signed_in(instance, &format!("olena@{domain}"), Role::Member);
+        signed_in(instance, &format!("sam@{domain}"), Role::Member);
+        block_on(ortus_mail::domains::add(instance, domain)).unwrap();
+        if domain.starts_with("alpha") {
+            alpha_token = token;
+        }
+    }
+    // An app password in alpha only.
+    let client = rust_web_server::test_client::TestClient::new(ortus_core::app(Arc::clone(&alpha)));
+    let made: serde_json::Value = serde_json::from_str(
+        client
+            .post("/api/v1/me/app-passwords")
+            .header("Authorization", &format!("Bearer {alpha_token}"))
+            .header("X-Requested-With", "ortus")
+            .body_text(r#"{"name":"Thunderbird"}"#)
+            .send()
+            .body_text(),
+    )
+    .unwrap();
+    let password = made["password"].as_str().unwrap().to_string();
+
+    let listener = block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await }).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (_stop_tx, mut stop) = tokio::sync::watch::channel(false);
+    let finder: Arc<dyn ortus_core::app::Finder> = Arc::clone(&workspaces) as _;
+    ortus_core::runtime::io().spawn(async move {
+        smtp::serve_target(
+            smtp::Target::Many(finder),
+            listener,
+            &mut stop,
+            Mode::Submission {
+                implicit_tls: false,
+            },
+        )
+        .await
+        .unwrap()
+    });
+
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut plain = BufReader::new(stream.try_clone().unwrap());
+    let mut raw = stream.try_clone().unwrap();
+    let mut line = || {
+        let mut l = String::new();
+        plain.read_line(&mut l).unwrap();
+        l
+    };
+    assert!(line().starts_with("220 mail.ministry.example"));
+    raw.write_all(b"EHLO laptop\r\n").unwrap();
+    reply_from(&mut line);
+    raw.write_all(b"STARTTLS\r\n").unwrap();
+    assert!(reply_from(&mut line).starts_with("220"));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certified.cert.der().clone()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connection = rustls::ClientConnection::new(
+        Arc::new(config),
+        "mail.ministry.example".try_into().unwrap(),
+    )
+    .unwrap();
+    let mut tls = rustls::StreamOwned::new(connection, stream);
+    let mut talk = |text: &str| -> String {
+        tls.write_all(text.as_bytes()).unwrap();
+        let mut reply = String::new();
+        loop {
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                tls.read_exact(&mut byte).unwrap();
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&line).to_string();
+            reply.push_str(&text);
+            if text.len() < 4 || text.as_bytes()[3] == b' ' {
+                return reply;
+            }
+        }
+    };
+    talk("EHLO laptop\r\n");
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let plain_auth = |who: &str| {
+        format!(
+            "AUTH PLAIN {}\r\n",
+            b64.encode(format!("\0{who}\0{password}"))
+        )
+    };
+    assert!(
+        talk(&plain_auth("olena@beta.ortus.test")).starts_with("535"),
+        "alpha's password is nothing in beta"
+    );
+    assert!(
+        talk(&plain_auth("olena@gamma.ortus.test")).starts_with("535"),
+        "no such workspace: as a wrong password"
+    );
+    assert!(
+        talk("MAIL FROM:<olena@beta.ortus.test>\r\n").starts_with("530"),
+        "not signed in"
+    );
+    let r = talk(&plain_auth("olena@alpha.ortus.test"));
+    assert!(r.starts_with("235"), "{r}");
+    assert!(talk("MAIL FROM:<olena@alpha.ortus.test>\r\n").starts_with("250"));
+    assert!(talk("RCPT TO:<sam@alpha.ortus.test>\r\n").starts_with("250"));
+    assert!(talk("DATA\r\n").starts_with("354"));
+    let reply = talk("From: Olena <olena@alpha.ortus.test>\r\nTo: sam@alpha.ortus.test\r\nSubject: hosted\r\nMessage-ID: <h1@alpha.ortus.test>\r\nDate: Fri, 20 Nov 2026 10:00:00 +0000\r\n\r\nSent from an app.\r\n.\r\n");
+    assert!(reply.starts_with("250"), "{reply}");
+    let inbox_of = |instance: &Arc<ortus_core::instance::Instance>, email: &str| {
+        let user = block_on(ortus_core::auth::accounts::by_email(
+            instance.store.as_ref(),
+            email,
+        ))
+        .unwrap()
+        .unwrap()
+        .id;
+        let inbox = block_on(store::by_role(instance.store.as_ref(), &user, "inbox")).unwrap();
+        block_on(store::entries(instance.store.as_ref(), &inbox.id, 0, 10)).unwrap()
+    };
+    assert_eq!(
+        "hosted",
+        inbox_of(&alpha, "sam@alpha.ortus.test")
+            .last()
+            .unwrap()
+            .subject
+    );
+    assert!(inbox_of(&beta, "sam@beta.ortus.test").is_empty());
+    talk("QUIT\r\n");
+}

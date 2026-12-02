@@ -114,6 +114,21 @@ impl App for Mail {
         ]
     }
 
+    fn hosted_tasks(&self) -> Vec<ortus_core::app::HostedTask> {
+        vec![
+            ortus_core::app::HostedTask {
+                role: ortus_core::config::Role::Mail,
+                name: "smtp",
+                run: smtp::run_hosted,
+            },
+            ortus_core::app::HostedTask {
+                role: ortus_core::config::Role::Mail,
+                name: "submission",
+                run: smtp::run_submission_hosted,
+            },
+        ]
+    }
+
     fn provide(&self, instance: &Arc<Instance>, services: &ortus_core::services::Services) {
         let mailer: Arc<dyn ortus_core::interfaces::Mailer> = Arc::new(invites::Service {
             instance: Arc::downgrade(instance),
