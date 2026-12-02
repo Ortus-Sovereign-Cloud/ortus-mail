@@ -684,6 +684,12 @@ fn relay() -> Option<Relay> {
     })
 }
 
+/// Whether delivery to outside addresses is off (`ORTUS_MAIL_OUTSIDE=off`)
+/// and no relay is set.
+fn outside_off() -> bool {
+    std::env::var("ORTUS_MAIL_OUTSIDE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+}
+
 /// Hands a message to the relay.
 async fn try_relay(relay: &Relay, hello: &str, envelope: &Envelope, raw: &[u8]) -> Outcome {
     let builder = if relay.plain {
@@ -913,6 +919,16 @@ pub async fn deliver(instance: Arc<Instance>, job: &Job) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let hello = crate::domains::Hosts::of(&instance).mail;
+    // Mail to outside addresses switched off (`ORTUS_MAIL_OUTSIDE=off`: a
+    // hosted service before its relay is set up, so its own address's
+    // reputation is never at stake): it comes back, with the reason.
+    if relay().is_none() && outside_off() {
+        let e = "Mail to addresses outside this service is not available yet.";
+        record_at(&instance, &delivery, "bounced", Some(e), None).await;
+        tell(&instance, &delivery, "bounced", e).await;
+        bounce(&instance, &delivery, e).await;
+        return Ok(());
+    }
     // Through the relay, when there is one: it finds the servers itself.
     if let Some(relay) = relay() {
         ortus_core::outbound::note(instance.store.as_ref(), "mail", &relay.host).await;
