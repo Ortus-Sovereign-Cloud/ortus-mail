@@ -109,7 +109,10 @@ fn one_listener_delivers_each_message_into_its_own_workspace() {
     let (_, beta) = block_on(workspaces.create("beta", 0)).unwrap();
     for (instance, domain) in [(&alpha, "alpha.ortus.test"), (&beta, "beta.ortus.test")] {
         signed_in(instance, &format!("olena@{domain}"), Role::Member);
-        block_on(ortus_mail::domains::add(instance, domain)).unwrap();
+        // As a new hosted workspace is set up: mail takes its domain.
+        let mail = instance.app("mail").unwrap();
+        block_on(mail.workspace_created(instance, domain)).unwrap();
+        assert!(block_on(store::is_our_domain(instance.store.as_ref(), domain)).unwrap());
     }
 
     let listener = block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await }).unwrap();

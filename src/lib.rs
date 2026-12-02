@@ -134,6 +134,20 @@ impl App for Mail {
         ]
     }
 
+    // A hosted workspace takes its own <name>.<domain> as a mail domain.
+    fn workspace_created<'a>(
+        &'a self,
+        instance: &'a Arc<Instance>,
+        domain: &'a str,
+    ) -> ortus_core::storage::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            domains::add(instance, domain)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
     fn provide(&self, instance: &Arc<Instance>, services: &ortus_core::services::Services) {
         let mailer: Arc<dyn ortus_core::interfaces::Mailer> = Arc::new(invites::Service {
             instance: Arc::downgrade(instance),
