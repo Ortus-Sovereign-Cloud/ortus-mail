@@ -343,6 +343,34 @@ pub async fn check(instance: &Instance, out: &Outgoing<'_>) -> Result<(), Refuse
 }
 
 /// Sends a message. Nothing goes anywhere unless every recipient may get it.
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// When `adding` more copies to outside addresses may leave: now, while
+/// the workspace's plan allows that many more today (UTC), else at the
+/// start of the next day.
+pub async fn later_today_or_tomorrow(instance: &Instance, adding: i64) -> i64 {
+    let now = now();
+    let Some(max) = instance.limits().mail_out_per_day else {
+        return now;
+    };
+    let today = now - now.rem_euclid(DAY_MS);
+    let sent = instance
+        .store
+        .query(
+            "SELECT COUNT(*) FROM mail_outbound WHERE created_at >= $1",
+            &[today.into()],
+        )
+        .await
+        .ok()
+        .and_then(|rows| rows.first().and_then(|r| r.int(0)))
+        .unwrap_or(0);
+    if sent + adding > max {
+        today + DAY_MS
+    } else {
+        now
+    }
+}
+
 pub async fn send(instance: &Instance, out: &Outgoing<'_>) -> Result<Sent, Refused> {
     let store = instance.store.as_ref();
     if out.to.len() > MAX_RECIPIENTS {
@@ -452,6 +480,9 @@ pub async fn send(instance: &Instance, out: &Outgoing<'_>) -> Result<Sent, Refus
     }
     // Every outside domain in one transaction.
     let queued: usize = away.values().map(Vec::len).sum();
+    // The workspace's plan: past its messages out for today, they wait in
+    // the outbox until the next day (never refused, never dropped).
+    let deliver_at = later_today_or_tomorrow(instance, queued as i64).await;
     let queue = async {
         let mut tx = store.begin().await?;
         for (domain, recipients) in &away {
@@ -465,7 +496,7 @@ pub async fn send(instance: &Instance, out: &Outgoing<'_>) -> Result<Sent, Refus
             }
             let id = format!("deliver-{}-{domain}", copy.message);
             let payload = serde_json::to_string(&job).unwrap_or_default();
-            ortus_core::jobs::enqueue_in(&mut *tx, &ortus_core::jobs::NewJob { id: &id, kind: DELIVER_JOB, payload: &payload, run_at: now(), max_attempts: 16 }, now()).await?;
+            ortus_core::jobs::enqueue_in(&mut *tx, &ortus_core::jobs::NewJob { id: &id, kind: DELIVER_JOB, payload: &payload, run_at: deliver_at, max_attempts: 16 }, now()).await?;
         }
         tx.commit().await
     }
