@@ -662,9 +662,10 @@ impl Session {
             }
             Err(reply) => return Ok(reply),
         };
+        let login = store::account_email(&instance, &user).await;
         let result = ortus_core::auth::app_passwords::authenticate(
             &instance,
-            &user,
+            &login,
             &password,
             &self.peer.ip().to_string(),
         )

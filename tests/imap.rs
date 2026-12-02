@@ -266,6 +266,37 @@ fn hosted_imap_opens_the_workspace_the_address_names() {
         keep.push(instance);
     }
 
+    // Maria signed up with an outside address; her mailbox is at alpha.
+    let maria_password = {
+        let alpha = &keep[0];
+        let token = signed_in(alpha, "maria@outside.example", Role::Member);
+        let maria = block_on(ortus_core::auth::accounts::by_email(
+            alpha.store.as_ref(),
+            "maria@outside.example",
+        ))
+        .unwrap()
+        .unwrap()
+        .id;
+        block_on(alpha.store.execute(
+            "INSERT INTO mail_addresses (address, user_id, kind, created_at) VALUES ($1, $2, 'extra', 0)",
+            &["maria@alpha.ortus.test".into(), maria.as_str().into()],
+        ))
+        .unwrap();
+        let client =
+            rust_web_server::test_client::TestClient::new(ortus_core::app(Arc::clone(alpha)));
+        let made: serde_json::Value = serde_json::from_str(
+            client
+                .post("/api/v1/me/app-passwords")
+                .header("Authorization", &format!("Bearer {token}"))
+                .header("X-Requested-With", "ortus")
+                .body_text(r#"{"name":"Phone"}"#)
+                .send()
+                .body_text(),
+        )
+        .unwrap();
+        made["password"].as_str().unwrap().to_string()
+    };
+
     let listener = block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await }).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (_stop_tx, mut stop) = tokio::sync::watch::channel(false);
@@ -385,5 +416,16 @@ fn hosted_imap_opens_the_workspace_the_address_names() {
         "{r}"
     );
     say(&mut tls, "b4", "LOGOUT");
+
+    // A mail app signs in with the mailbox address, not the outside one.
+    let mut tls = session();
+    until(&mut tls, "*");
+    let r = say(
+        &mut tls,
+        "c1",
+        &format!("LOGIN maria@alpha.ortus.test {maria_password}"),
+    );
+    assert!(r.contains("c1 OK"), "by her mailbox at the workspace: {r}");
+    say(&mut tls, "c2", "LOGOUT");
     drop(keep);
 }

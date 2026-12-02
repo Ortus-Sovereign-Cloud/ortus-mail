@@ -1286,9 +1286,10 @@ impl Session {
             out.extend(format!("{tag} NO [UNAVAILABLE] Try again later\r\n").into_bytes());
             return;
         };
+        let login = store::account_email(&instance, user).await;
         let result = ortus_core::auth::app_passwords::authenticate(
             &instance,
-            user,
+            &login,
             password,
             &self.peer.ip().to_string(),
         )

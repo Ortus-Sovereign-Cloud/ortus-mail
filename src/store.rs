@@ -866,6 +866,29 @@ pub fn message_of_blob(blob: &str) -> Option<&str> {
 /// Mail stored before the search index: put in it, some at a time.
 pub const INDEX_JOB: &str = "mail.index";
 
+/// The account email to sign in as, for what a mail app typed: the
+/// account email itself, or any mailbox address of the person (their
+/// address at the workspace's domain, an extra address). Unknown: as typed.
+pub async fn account_email(instance: &Instance, typed: &str) -> String {
+    let store = instance.store.as_ref();
+    let typed = typed.trim().to_ascii_lowercase();
+    if ortus_core::auth::accounts::by_email(store, &typed)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return typed;
+    }
+    let Ok(Some(user)) = recipient(store, &typed).await else {
+        return typed;
+    };
+    match ortus_core::auth::accounts::by_id(store, &user).await {
+        Ok(Some(account)) => account.email,
+        _ => typed,
+    }
+}
+
 /// Where each installation's backlog look last ended (received time and
 /// id), newest first; none starts from the newest again. One entry per
 /// installation (a hosted program runs many), by its data directory.
