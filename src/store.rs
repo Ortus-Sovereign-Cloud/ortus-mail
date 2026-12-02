@@ -866,9 +866,28 @@ pub fn message_of_blob(blob: &str) -> Option<&str> {
 /// Mail stored before the search index: put in it, some at a time.
 pub const INDEX_JOB: &str = "mail.index";
 
-/// Where the backlog's last look ended (received time and id), newest
-/// first; `None` starts from the newest again.
-static BACKLOG_AT: std::sync::Mutex<Option<(i64, String)>> = std::sync::Mutex::new(None);
+/// Where each installation's backlog look last ended (received time and
+/// id), newest first; none starts from the newest again. One entry per
+/// installation (a hosted program runs many), by its data directory.
+static BACKLOG_AT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (i64, String)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn backlog_at(instance: &Instance) -> Option<(i64, String)> {
+    BACKLOG_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&instance.config.data_dir)
+        .cloned()
+}
+
+fn set_backlog_at(instance: &Instance, at: Option<(i64, String)>) {
+    let mut all = BACKLOG_AT.lock().unwrap_or_else(|e| e.into_inner());
+    match at {
+        Some(at) => all.insert(instance.config.data_dir.clone(), at),
+        None => all.remove(&instance.config.data_dir),
+    };
+}
 
 pub async fn index_backlog(instance: &Instance) -> Result<(), String> {
     // A page at a time, asking the core which are not in its index yet:
@@ -876,7 +895,7 @@ pub async fn index_backlog(instance: &Instance) -> Result<(), String> {
     // from where the last run stopped, round again from the newest.
     let mut rows = Vec::new();
     for _ in 0..20 {
-        let at = BACKLOG_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let at = backlog_at(instance);
         let page = match &at {
             None => instance.store.query("SELECT id, user_id, thread_id, blob, received_at FROM mail_messages ORDER BY received_at DESC, id DESC LIMIT 500", &[]).await,
             Some((when, id)) => instance.store.query("SELECT id, user_id, thread_id, blob, received_at FROM mail_messages WHERE received_at < $1 OR (received_at = $1 AND id < $2) ORDER BY received_at DESC, id DESC LIMIT 500", &[(*when).into(), id.as_str().into()]).await,
@@ -888,8 +907,7 @@ pub async fn index_backlog(instance: &Instance) -> Result<(), String> {
                 r.text(0).unwrap_or_default().to_string(),
             )
         });
-        *BACKLOG_AT.lock().unwrap_or_else(|e| e.into_inner()) =
-            if page.len() < 500 { None } else { next };
+        set_backlog_at(instance, if page.len() < 500 { None } else { next });
         let ids: Vec<String> = page
             .iter()
             .filter_map(|r| r.text(0).map(str::to_string))
@@ -904,12 +922,7 @@ pub async fn index_backlog(instance: &Instance) -> Result<(), String> {
             page.into_iter()
                 .filter(|r| r.text(0).is_some_and(|id| missing.contains(id))),
         );
-        if rows.len() >= 300
-            || BACKLOG_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none()
-        {
+        if rows.len() >= 300 || backlog_at(instance).is_none() {
             break;
         }
     }

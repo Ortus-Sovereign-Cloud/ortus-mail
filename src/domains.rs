@@ -45,14 +45,15 @@ impl Hosts {
         let web = web
             .rsplit_once(':')
             .map_or(web.clone(), |(host, _)| host.to_string());
-        let mail = std::env::var("ORTUS_MAIL_HOSTNAME")
-            .ok()
-            .filter(|h| !h.trim().is_empty())
+        let mail = instance
+            .config
+            .var("ORTUS_MAIL_HOSTNAME")
             .unwrap_or_else(|| web.clone());
         // The calendar app's listener (ORTUS_DAVS_LISTEN, 0.0.0.0:8443).
         let dav = instance.app("calendar").map(|_| {
-            std::env::var("ORTUS_DAVS_LISTEN")
-                .ok()
+            instance
+                .config
+                .var("ORTUS_DAVS_LISTEN")
                 .and_then(|a| a.rsplit_once(':').and_then(|(_, p)| p.parse().ok()))
                 .unwrap_or(8443)
         });
