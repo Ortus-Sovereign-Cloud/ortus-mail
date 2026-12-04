@@ -269,5 +269,16 @@ fn the_admin_console_learns_which_addresses_are_mailboxes_here() {
             !ortus_core::runtime::block_on(ours.is_ours("elsewhere.example")),
             "{name}"
         );
+        // The owner's first steps: the domain is connected, not yet checked;
+        // nobody brought old mail over.
+        assert_eq!(
+            vec![(domain.clone(), false)],
+            ortus_core::runtime::block_on(ours.connected()),
+            "{name}"
+        );
+        assert!(
+            !ortus_core::runtime::block_on(ours.imported("nobody")),
+            "{name}"
+        );
     }
 }

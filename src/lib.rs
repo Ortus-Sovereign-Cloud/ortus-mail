@@ -397,4 +397,51 @@ impl ortus_core::interfaces::MailDomains for OurDomains {
                 .unwrap_or(false)
         })
     }
+
+    /// The domains an owner connected: in hosted Ortus all but the one the
+    /// workspace was made with (its first), elsewhere all; checked ones are
+    /// verified.
+    fn connected<'a>(&'a self) -> BoxFuture<'a, Vec<(String, bool)>> {
+        Box::pin(async move {
+            let Some(instance) = self.instance.upgrade() else {
+                return Vec::new();
+            };
+            let hosted = matches!(instance.config.vars, ortus_core::config::Vars::Own(_));
+            let rows = instance
+                .store
+                .query(
+                    "SELECT domain, state FROM mail_domains ORDER BY added_at, domain",
+                    &[],
+                )
+                .await
+                .unwrap_or_default();
+            rows.iter()
+                .skip(usize::from(hosted))
+                .map(|r| {
+                    (
+                        r.text(0).unwrap_or_default().to_string(),
+                        r.text(1) == Some("verified"),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// Whether mail was brought over for the person (an import copied some).
+    fn imported<'a>(&'a self, user: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Some(instance) = self.instance.upgrade() else {
+                return false;
+            };
+            instance
+                .store
+                .query(
+                    "SELECT 1 FROM mail_import_accounts WHERE target_user = $1 AND copied > 0 LIMIT 1",
+                    &[user.into()],
+                )
+                .await
+                .map(|r| !r.is_empty())
+                .unwrap_or(false)
+        })
+    }
 }
