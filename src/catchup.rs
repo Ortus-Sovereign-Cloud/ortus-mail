@@ -48,7 +48,7 @@ async fn since(instance: &Instance, user: &str, now: i64) -> Result<i64, ApiErro
 }
 
 /// Mail sent by machines, not people (nothing to reply to).
-fn automated(address: &str) -> bool {
+pub(crate) fn automated(address: &str) -> bool {
     let local = address
         .split('@')
         .next()

@@ -19,6 +19,7 @@ pub mod send;
 pub mod smtp;
 pub mod spam;
 pub mod store;
+pub mod today;
 pub mod user;
 
 use std::borrow::Cow;
@@ -54,6 +55,15 @@ impl App for Mail {
 
     fn migrations(&self) -> &'static [Migration] {
         store::MIGRATIONS
+    }
+
+    fn today<'a>(
+        &'a self,
+        instance: &'a Instance,
+        user: &'a str,
+        now: i64,
+    ) -> BoxFuture<'a, Result<ortus_core::today::Today, String>> {
+        Box::pin(today::today(instance, user, now))
     }
 
     fn routes(&self) -> Vec<Route> {
