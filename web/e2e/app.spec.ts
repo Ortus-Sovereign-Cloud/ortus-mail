@@ -36,7 +36,11 @@ for (const locale of LOCALES) {
     const inbox = page.locator("ortus-mail-inbox");
     await expect(inbox.getByRole("heading", { level: 1, name: locale.texts.inbox as string })).toBeAttached();
     await expect(inbox.getByRole("navigation").getByRole("button", { name: locale.texts.inbox as string })).toHaveAttribute("aria-current", "page");
-    await expect(inbox.getByRole("tab", { name: locale.texts.tabImportant as string })).toHaveAttribute("aria-selected", "true");
+    await expect(inbox.getByRole("navigation").getByRole("button", { name: new RegExp(`^${locale.texts.needsYou as string}`) })).toBeVisible();
+    await expect(inbox.getByRole("navigation").getByRole("button", { name: locale.texts.moreFolders as string })).toHaveAttribute("aria-expanded", "false");
+    await inbox.getByRole("button", { name: locale.texts.filter as string, exact: true }).click();
+    await expect(inbox.getByRole("menuitemradio", { name: locale.texts.tabImportant as string })).toHaveAttribute("aria-checked", "true");
+    await page.keyboard.press("Escape");
     await expect(inbox.getByRole("button", { name: /Anna Kowalska/ })).toBeVisible();
     await expect(inbox.getByRole("searchbox", { name: locale.texts.searchMail as string })).toBeVisible();
     await expect(inbox.getByRole("link", { name: locale.texts.newMessage as string })).toBeVisible();

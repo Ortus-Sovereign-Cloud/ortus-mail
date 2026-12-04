@@ -13,6 +13,7 @@ pub mod import;
 pub mod invites;
 pub mod jmap;
 pub mod later;
+pub mod needs;
 pub mod reports;
 pub mod restore;
 pub mod send;
@@ -75,6 +76,7 @@ impl App for Mail {
         all.extend(import::routes());
         all.extend(invites::routes());
         all.extend(catchup::routes());
+        all.extend(needs::routes());
         all.extend(addresses::routes());
         all
     }

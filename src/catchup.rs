@@ -75,11 +75,14 @@ pub(crate) fn automated(address: &str) -> bool {
 }
 
 /// Files read at once.
-const AT_ONCE: usize = 16;
+pub(crate) const AT_ONCE: usize = 16;
 
 /// The files named (at most [`AT_ONCE`]), read at the same time; `None`
 /// where none is wanted or it could not be read.
-async fn read_all(instance: &Arc<Instance>, blobs: &[Option<String>]) -> Vec<Option<Vec<u8>>> {
+pub(crate) async fn read_all(
+    instance: &Arc<Instance>,
+    blobs: &[Option<String>],
+) -> Vec<Option<Vec<u8>>> {
     let mut out: Vec<Option<Vec<u8>>> = vec![None; blobs.len()];
     let mut reading = tokio::task::JoinSet::new();
     for (index, blob) in blobs.iter().enumerate() {
@@ -159,12 +162,7 @@ async fn catch_up(request: &Request, instance: &Arc<Instance>) -> Result<Respons
         // An invitation still waiting for an answer.
         if let Some(raw) = raws[index % AT_ONCE].take() {
             if let Some(inv) = crate::invites::shown(instance, &me.id, &raw).await {
-                let waiting = inv["method"] != "REPLY"
-                    && inv["method"] != "CANCEL"
-                    && inv["cancelled"] != true
-                    && inv["inCalendar"] == true
-                    && inv["answer"] == "NEEDS-ACTION";
-                if waiting {
+                if crate::needs::invite_waits(&inv) {
                     invites.push(json!({"id": id, "summary": inv["summary"], "start": inv["start"], "from": if name.is_empty() { from.clone() } else { name.to_string() }}));
                 }
                 continue;

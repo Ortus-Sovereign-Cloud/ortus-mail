@@ -1,6 +1,6 @@
 // Mail for the browser tests: imported through the same JMAP the apps
 // use (upload, then Email/import), oldest first.
-import type { APIRequestContext } from "@playwright/test";
+import type { APIRequestContext, Page } from "@playwright/test";
 
 const ANNA_1 = `From: Anna Kowalska <anna@regional.example>
 To: Olena Hrytsenko <olena@ministry.example>, finance@ministry.example
@@ -67,4 +67,21 @@ export async function importMessage(request: APIRequestContext, token: string, a
   });
   const body = await r.json();
   if (!body.methodResponses[0][1].created?.m) throw new Error(`import failed: ${JSON.stringify(body)}`);
+}
+
+/** The page sees `app` as installed (the test server has only the core and mail). */
+export async function withApp(page: Page, app: string): Promise<void> {
+  await page.route("**/api/v1/apps", async (route) => {
+    const real = await route.fetch();
+    const body = (await real.json()) as { apps: { id: string }[] };
+    if (!body.apps.some((a) => a.id === app)) body.apps.push({ ...body.apps[0], id: app });
+    await route.fulfill({ response: real, json: body });
+  });
+}
+
+/** The clock for the screenshots compared with the boards: today at 11:58. */
+export function boardTime(): Date {
+  const at = new Date();
+  at.setHours(11, 58, 0, 0);
+  return at;
 }

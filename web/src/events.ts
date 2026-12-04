@@ -9,9 +9,18 @@ export interface Toast {
   seconds?: number;
 }
 
+/** Where the inbox was before Compose opened over it. */
+let inboxAddress = "/mail";
+
 export function navigate(url: string): void {
+  if (location.pathname === "/mail") inboxAddress = location.pathname + location.search;
   history.pushState(null, "", url);
   window.dispatchEvent(new PopStateEvent("popstate"));
+}
+
+/** Closes Compose: back to the inbox as it was. */
+export function backToInbox(): void {
+  navigate(inboxAddress);
 }
 
 export function toast(detail: Toast): void {

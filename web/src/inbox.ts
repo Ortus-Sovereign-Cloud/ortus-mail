@@ -1,27 +1,40 @@
-// The inbox (board Main): folders and labels, the list with its tabs and
-// catch-up card, the thread being read with a quick reply, and the day's
-// agenda column.
+// The inbox (board MailInbox): folders (Needs you, More folders) and
+// labels, the list with its Filter menu (and the catch-up card on top of
+// Needs you), and the thread being read with Done, Snooze and More, its
+// files as cards and a reply that opens out; with no mail open, the day's
+// agenda.
 import { ApiError, LitElement, LocalizeController, call, controls, css, customElement, html, me, nothing, repeat, state, svg, type Me } from "ortus-kit";
 import { t } from "./i18n.js";
 import { LIST_PROPERTIES, MethodError, READ_PROPERTIES, deliveryState, jmap, labelsOf, type Email, type EmailAddress, type Invite, type Mailbox } from "./jmap.js";
 import type { MailKey } from "./locales/en.js";
 import { calendarInstalled, driveInstalled, navigate, toast } from "./events.js";
+import { closeOnLeave, focusFirstItem, menuKeys } from "./menu.js";
 
-const ICON_ARCHIVE = svg`<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>`;
-const ICON_TRASH = svg`<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>`;
 const ICON_SEARCH = svg`<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`;
-const ICON_CLOCK = svg`<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>`;
 const ICON_BACK = svg`<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>`;
-const ICON_SEND = svg`<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>`;
+const ICON_FILTER = svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>`;
+const ICON_CHEVRON = svg`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`;
 
-const FOLDERS: { role: string; key: MailKey; count: "unread" | "total" | null }[] = [
+interface Folder {
+  role: string;
+  key: MailKey;
+  count: "unread" | "total" | "needs" | null;
+}
+
+/** The folders always shown; "needs" is Needs you (not a mailbox). */
+const FOLDERS: Folder[] = [
   { role: "inbox", key: "inbox", count: "unread" },
-  { role: "today", key: "today", count: null },
-  { role: "snoozed", key: "snoozed", count: "total" },
-  { role: "scheduled", key: "scheduled", count: "total" },
+  { role: "needs", key: "needsYou", count: "needs" },
   { role: "sent", key: "sent", count: null },
   { role: "drafts", key: "drafts", count: "total" },
   { role: "archive", key: "archive", count: null },
+];
+
+/** The folders under "More folders" (with the person's own). */
+const MORE_FOLDERS: Folder[] = [
+  { role: "today", key: "today", count: null },
+  { role: "snoozed", key: "snoozed", count: "total" },
+  { role: "scheduled", key: "scheduled", count: "total" },
   { role: "junk", key: "junk", count: "unread" },
   { role: "trash", key: "trash", count: null },
 ];
@@ -34,14 +47,13 @@ const TABS = [
 
 type Tab = (typeof TABS)[number]["id"];
 
-/** Where the person is: folder (a role or a mailbox id), label, tab, search, thread. */
+/** Where the person is: folder (a role, "needs" or a mailbox id), label, filter, search, thread. */
 interface Place {
   box: string;
   label: string | null;
   tab: Tab;
   q: string;
   thread: string | null;
-  only: string[] | null;
 }
 
 function readPlace(): Place {
@@ -53,7 +65,6 @@ function readPlace(): Place {
     tab: TABS.some((x) => x.id === tab) ? (tab as Tab) : "important",
     q: p.get("q") ?? "",
     thread: p.get("thread"),
-    only: null,
   };
 }
 
@@ -127,26 +138,150 @@ export class OrtusMailInbox extends LitElement {
         clip-path: inset(50%);
         white-space: nowrap;
       }
-      .top {
+      /* Board MailInbox: folders, the list and the reader side by side,
+         parted by thin lines. */
+      .columns {
         display: grid;
-        grid-template-columns: 196px minmax(0, 1fr);
-        gap: 20px;
+        grid-template-columns: 216px minmax(300px, 360px) minmax(0, 1fr);
+        min-block-size: var(--ortus-screen, 100%);
+        box-sizing: border-box;
+        align-items: stretch;
+      }
+      nav.folders {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding-block: 20px;
+        padding-inline: 12px;
+        border-inline-end: 1px solid var(--ortus-line);
+        box-sizing: border-box;
+        min-inline-size: 0;
+      }
+      .new {
+        display: flex;
         align-items: center;
-        padding-block: 14px;
-        padding-inline: 12px 24px;
-        border-block-end: 1px solid var(--ortus-line);
+        justify-content: center;
+        gap: 8px;
+        block-size: 44px;
+        padding-inline: 14px;
+        margin-block-end: 14px;
+        border-radius: 10px;
+        background: var(--ortus-accent);
+        color: var(--ortus-bg);
+        font-weight: 600;
+        font-size: 14px;
+        text-decoration: none;
+      }
+      .folder {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-block-size: 40px;
+        padding-block: 8px;
+        padding-inline: 12px;
+        box-sizing: border-box;
+        border-radius: 8px;
+        border: 0;
+        background: none;
+        color: var(--ortus-text-2);
+        font: inherit;
+        font-size: 14px;
+        text-align: start;
+        cursor: pointer;
+        text-decoration: none;
+        transition: background calc(120ms * var(--ortus-motion, 1));
+      }
+      .folder:hover {
+        background: var(--ortus-hover);
+      }
+      .folder[aria-current="page"] {
+        background: var(--ortus-current);
+        color: var(--ortus-text);
+      }
+      .folder .count {
+        color: var(--ortus-text-2);
+        font-size: 13px;
+      }
+      .folder[aria-current="page"] .count {
+        color: var(--ortus-text-2);
+      }
+      .folder.more-toggle {
+        color: var(--ortus-text-3);
+      }
+      .folder.more-toggle svg {
+        flex: none;
+        transition: rotate calc(150ms * var(--ortus-motion, 1));
+      }
+      .folder.more-toggle[aria-expanded="true"] svg {
+        rotate: 180deg;
+      }
+      .more-folders {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding-inline-start: 8px;
+      }
+      .more-folders[hidden] {
+        display: none;
+      }
+      .labels-head {
+        margin-block: 18px 6px;
+        margin-inline: 12px;
+        color: var(--ortus-text-3);
+        font-size: 12px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+      }
+      .dot {
+        inline-size: 8px;
+        block-size: 8px;
+        border-radius: 50%;
+        margin-inline-end: 10px;
+        flex: none;
+      }
+      .folder .name {
+        display: flex;
+        align-items: center;
+      }
+      section.list {
+        display: flex;
+        flex-direction: column;
+        min-inline-size: 0;
+        border-inline-end: 1px solid var(--ortus-line);
+      }
+      .list-head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding-block: 18px 12px;
+        padding-inline: 18px;
+      }
+      .list-head h1 {
+        margin: 0;
+        flex: 1;
+        min-inline-size: 0;
+        font-size: 22px;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .list-head .filtered {
+        color: var(--ortus-text-3);
+        font-size: 13px;
       }
       .search {
         display: flex;
         align-items: center;
         gap: 10px;
         box-sizing: border-box;
-        max-inline-size: 446px;
-        block-size: 42px;
-        padding-inline: 14px;
-        border-radius: 12px;
+        block-size: 40px;
+        margin-block: 0 12px;
+        margin-inline: 18px;
+        padding-inline: 12px;
+        border-radius: 10px;
         border: 1px solid var(--ortus-line-strong);
-        background: var(--ortus-surface);
+        background: var(--ortus-field);
         color: var(--ortus-text-3);
       }
       .search input {
@@ -156,7 +291,7 @@ export class OrtusMailInbox extends LitElement {
         background: none;
         color: var(--ortus-text);
         font: inherit;
-        font-size: 15px;
+        font-size: 14px;
       }
       .search input:focus {
         outline: none;
@@ -164,100 +299,25 @@ export class OrtusMailInbox extends LitElement {
       .search:focus-within {
         border-color: var(--ortus-accent);
       }
-      .columns {
-        display: grid;
-        grid-template-columns: 196px 344px minmax(0, 1fr) 228px;
-        gap: 16px 20px;
-        padding-block: 20px;
-        padding-inline: 12px 24px;
-        box-sizing: border-box;
-        align-items: start;
-      }
-      nav.folders {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
-      .new {
-        display: flex;
-        align-items: center;
-        block-size: 44px;
-        padding-inline: 14px;
-        margin-block-end: 20px;
-        border-radius: 12px;
-        background: var(--ortus-accent);
-        color: var(--ortus-bg);
-        font-weight: 600;
-        font-size: 15px;
-        text-decoration: none;
-      }
-      .folder {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        block-size: 40px;
-        padding-inline: 12px;
-        border-radius: 10px;
-        border: 1px solid transparent;
-        background: none;
-        color: var(--ortus-text);
-        font: inherit;
-        font-size: 15px;
-        text-align: start;
-        cursor: pointer;
-        text-decoration: none;
-      }
-      .folder:hover {
-        background: var(--ortus-hover);
-      }
-      .folder[aria-current="page"] {
-        background: var(--ortus-surface-2);
-        border-color: var(--ortus-line-strong);
-        font-weight: 600;
-      }
-      .folder .count {
-        color: var(--ortus-text-3);
-        font-size: 13px;
-        font-weight: 400;
-      }
-      .labels-head {
-        margin-block: 20px 6px;
-        padding-inline: 12px;
-        color: var(--ortus-text-3);
-        font-size: 13px;
-        font-weight: 400;
-      }
-      .dot {
-        inline-size: 7px;
-        block-size: 7px;
-        border-radius: 50%;
-        margin-inline-end: 10px;
-        flex: none;
-      }
-      .folder .name {
-        display: flex;
-        align-items: center;
-      }
-      .list {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-        min-inline-size: 0;
-      }
-      ul.list {
+      ul.items {
         list-style: none;
         margin: 0;
         padding: 0;
       }
+      ul.items > li + li .item {
+        border-block-start: 1px solid var(--ortus-line);
+      }
       .catchup {
-        padding: 18px 20px;
-        margin-block-end: 16px;
-        border-radius: 18px;
+        margin-block: 0 12px;
+        margin-inline: 18px;
+        padding-block: 14px;
+        padding-inline: 16px;
+        border-radius: 14px;
         border: 1px solid var(--ortus-line-strong);
         background: var(--ortus-surface);
       }
       .catchup .head {
-        margin-block: 0 8px;
+        margin-block: 0 6px;
         margin-inline: 0;
         font-size: 13px;
         color: var(--ortus-text-3);
@@ -267,65 +327,119 @@ export class OrtusMailInbox extends LitElement {
         font-weight: 600;
       }
       .catchup p {
-        margin-block: 0 14px;
-        margin-inline: 0;
-        font-size: 15px;
+        margin: 0;
+        font-size: 14px;
         line-height: 1.5;
       }
-      .tabs {
-        display: flex;
-        gap: 4px;
-        margin-block-end: 12px;
+      .wrap {
+        position: relative;
       }
-      .tab {
-        block-size: 36px;
+      .icon {
+        display: grid;
+        place-items: center;
+        inline-size: 40px;
+        block-size: 40px;
+        border-radius: 10px;
+        border: 1px solid var(--ortus-line-strong);
+        background: transparent;
+        color: var(--ortus-text-2);
+        cursor: pointer;
+        font: inherit;
+        font-size: 16px;
+      }
+      .icon:hover,
+      .text-button:hover {
+        background: var(--ortus-hover);
+      }
+      .text-button {
+        block-size: 40px;
         padding-inline: 14px;
         border-radius: 10px;
-        border: 0;
-        background: none;
-        color: var(--ortus-text-3);
+        border: 1px solid var(--ortus-line-strong);
+        background: transparent;
+        color: var(--ortus-text);
         font: inherit;
         font-size: 14px;
+        font-weight: 500;
         cursor: pointer;
       }
-      .tab[aria-selected="true"] {
-        background: var(--ortus-surface-2);
-        color: var(--ortus-text);
-        font-weight: 600;
-      }
       .item {
-        display: grid;
-        grid-template-columns: 40px minmax(0, 1fr) auto;
-        gap: 2px 14px;
-        align-items: center;
-        padding: 12px 16px;
-        border-radius: 14px;
-        border: 1px solid transparent;
+        display: block;
+        inline-size: 100%;
+        box-sizing: border-box;
+        padding-block: 14px;
+        padding-inline: 18px;
+        border: 0;
+        border-inline-start: 3px solid transparent;
         background: none;
-        color: var(--ortus-text);
+        color: var(--ortus-text-2);
         font: inherit;
         text-align: start;
         cursor: pointer;
-        inline-size: 100%;
-        box-sizing: border-box;
       }
       .item:hover {
         background: var(--ortus-hover);
       }
       .item[aria-current="true"] {
-        background: var(--ortus-surface-2);
-        border-color: var(--ortus-line-strong);
+        background: var(--ortus-accent-soft);
+        border-inline-start-color: var(--ortus-accent);
       }
-      .avatar {
-        grid-row: span 2;
-        display: grid;
-        place-items: center;
-        inline-size: 40px;
-        block-size: 40px;
-        border-radius: 50%;
+      .item .line {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        min-inline-size: 0;
+      }
+      .item .from {
+        flex: 1;
+        min-inline-size: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 14px;
+      }
+      .item .time {
+        flex: none;
+        color: var(--ortus-text-3);
         font-size: 13px;
+      }
+      .item .subject {
+        display: block;
+        margin-block-start: 2px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 14px;
+      }
+      .item .snippet {
+        flex: 1;
+        min-inline-size: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--ortus-text-3);
+        font-size: 13px;
+      }
+      .item.unread {
+        color: var(--ortus-text);
+      }
+      .item.unread .from {
         font-weight: 600;
-        color: var(--ortus-bg);
+      }
+      .item.unread .subject {
+        font-weight: 500;
+      }
+      .outside-badge {
+        display: inline-block;
+        margin-inline-start: 4px;
+        padding-block: 1px;
+        padding-inline: 5px;
+        border-radius: 4px;
+        border: 1px solid color-mix(in srgb, var(--ortus-orange) 45%, transparent);
+        color: var(--ortus-orange);
+        font-size: 11px;
+        font-weight: 600;
+        vertical-align: 1px;
       }
       .tone0 { background: var(--ortus-orange); }
       .tone1 { background: #9aa3b5; }
@@ -333,41 +447,49 @@ export class OrtusMailInbox extends LitElement {
       .tone3 { background: var(--ortus-teal); }
       .tone4 { background: var(--ortus-lime); }
       .tone5 { background: #c9a7ff; }
-      .item .from {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        font-size: 15px;
-      }
-      .item .time {
-        color: var(--ortus-text-3);
-        font-size: 13px;
-      }
-      .item .subject {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+      .avatar {
+        display: grid;
+        place-items: center;
+        inline-size: 40px;
+        block-size: 40px;
+        border-radius: 50%;
         font-size: 14px;
-        color: var(--ortus-text-2);
-      }
-      .item.unread .from,
-      .item.unread .subject {
         font-weight: 600;
-        color: var(--ortus-text);
+        color: var(--ortus-bg);
+        flex: none;
       }
       .chip {
         display: inline-block;
-        padding: 2px 8px;
+        flex: none;
+        padding-block: 1px;
+        padding-inline: 7px;
         border-radius: 6px;
-        font-size: 13px;
+        font-size: 12px;
         font-weight: 600;
         white-space: nowrap;
       }
       .chip.failed { background: #3a1c22; color: var(--ortus-red); }
       .chip.trying { background: #3a2a1c; color: var(--ortus-orange); }
+      .chip.tone0 { background: #3a2a1c; color: var(--ortus-orange); }
+      .chip.tone1 { background: #252a35; color: var(--ortus-text-2); }
+      .chip.tone2 { background: #232a4d; color: var(--ortus-accent); }
+      .chip.tone3 { background: #163331; color: var(--ortus-teal); }
+      .chip.tone4 { background: #2c3519; color: var(--ortus-lime); }
+      .chip.tone5 { background: #30264a; color: #c9a7ff; }
+      .chip.invite {
+        background: color-mix(in srgb, var(--ortus-teal) 18%, transparent);
+        color: var(--ortus-teal);
+      }
+      .dot.tone0 { background: var(--ortus-orange); }
+      .dot.tone1 { background: #9aa3b5; }
+      .dot.tone2 { background: var(--ortus-accent); }
+      .dot.tone3 { background: var(--ortus-teal); }
+      .dot.tone4 { background: var(--ortus-lime); }
+      .dot.tone5 { background: #c9a7ff; }
       .delivery {
-        margin-top: 16px;
-        padding: 12px 16px;
+        margin-block-start: 16px;
+        padding-block: 12px;
+        padding-inline: 16px;
         border: 1px solid var(--ortus-line);
         border-radius: 12px;
         display: grid;
@@ -380,78 +502,64 @@ export class OrtusMailInbox extends LitElement {
       .delivery .bounced { color: var(--ortus-red); }
       .delivery .deferred span:first-child, .delivery .queued span:first-child { color: var(--ortus-orange); }
       .delivery .again { justify-self: start; }
-      .chip.tone0 { background: #3a2a1c; color: var(--ortus-orange); }
-      .chip.tone1 { background: #252a35; color: var(--ortus-text-2); }
-      .chip.tone2 { background: #232a4d; color: var(--ortus-accent); }
-      .chip.tone3 { background: #163331; color: var(--ortus-teal); }
-      .chip.tone4 { background: #2c3519; color: var(--ortus-lime); }
-      .chip.tone5 { background: #30264a; color: #c9a7ff; }
-      .dot.tone0 { background: var(--ortus-orange); }
-      .dot.tone1 { background: #9aa3b5; }
-      .dot.tone2 { background: var(--ortus-accent); }
-      .dot.tone3 { background: var(--ortus-teal); }
-      .dot.tone4 { background: var(--ortus-lime); }
-      .dot.tone5 { background: #c9a7ff; }
       .reader {
-        padding: 28px 32px;
-        border-radius: 18px;
-        border: 1px solid var(--ortus-line);
-        background: var(--ortus-surface);
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        padding-block: 22px;
+        padding-inline: 28px;
         min-inline-size: 0;
+        box-sizing: border-box;
       }
       .reader .title {
         display: flex;
-        justify-content: space-between;
-        gap: 16px;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
       }
       .reader h2 {
-        margin-block: 0 8px;
-        margin-inline: 0;
-        font-size: 24px;
+        margin: 0;
+        flex: 1 1 300px;
+        min-inline-size: 0;
+        font-size: 22px;
         font-weight: 600;
-        line-height: 1.2;
+        line-height: 1.25;
         overflow-wrap: anywhere;
       }
       .actions {
         display: flex;
+        flex-wrap: wrap;
         gap: 8px;
-        flex: none;
-      }
-      .icon {
-        display: grid;
-        place-items: center;
-        inline-size: 40px;
-        block-size: 40px;
-        border-radius: 10px;
-        border: 1px solid var(--ortus-line-strong);
-        background: none;
-        color: var(--ortus-text);
-        cursor: pointer;
-      }
-      .icon:hover {
-        background: var(--ortus-hover);
-      }
-      .snooze {
-        position: relative;
       }
       .menu {
         position: absolute;
-        inset-block-start: 46px;
+        inset-block-start: calc(100% + 6px);
         inset-inline-end: 0;
         z-index: 3;
         display: flex;
         flex-direction: column;
-        min-inline-size: 230px;
+        min-inline-size: 240px;
+        max-block-size: 70vh;
+        overflow-y: auto;
         padding: 6px;
         border-radius: 12px;
-        border: 1px solid var(--ortus-line-strong);
-        background: var(--ortus-surface-2);
+        border: 1px solid var(--ortus-glass-line);
+        background: var(--ortus-glass-strong);
+        backdrop-filter: blur(16px);
+        box-shadow: var(--ortus-glass-shadow);
+      }
+      .menu.start {
+        inset-inline-end: auto;
+        inset-inline-start: 0;
       }
       .menu button {
         display: flex;
         justify-content: space-between;
+        align-items: center;
         gap: 12px;
-        padding: 10px 12px;
+        min-block-size: 40px;
+        padding-block: 8px;
+        padding-inline: 12px;
         border: 0;
         border-radius: 8px;
         background: none;
@@ -461,19 +569,38 @@ export class OrtusMailInbox extends LitElement {
         text-align: start;
         cursor: pointer;
       }
-      .menu button:hover {
+      .menu button:hover,
+      .menu button:focus-visible {
         background: var(--ortus-hover);
+        outline: none;
       }
-      .menu small {
+      .menu small,
+      .menu .menu-head {
         color: var(--ortus-text-3);
+      }
+      .menu .menu-head {
+        margin-block: 8px 2px;
+        margin-inline: 12px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .menu hr {
+        inline-size: 100%;
+        margin-block: 4px;
+        border: 0;
+        border-block-start: 1px solid var(--ortus-line-strong);
+      }
+      .menu [aria-checked="true"]::after {
+        content: "✓";
+        color: var(--ortus-accent);
       }
       .banner {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        margin-block-end: 20px;
-        padding: 12px 16px;
+        padding-block: 12px;
+        padding-inline: 16px;
         border-radius: 12px;
         background: #1c2240;
         font-size: 14px;
@@ -483,33 +610,34 @@ export class OrtusMailInbox extends LitElement {
       }
       .meta {
         display: flex;
+        flex-wrap: wrap;
         gap: 8px;
         align-items: center;
-        margin-block-end: 24px;
+        margin: 0;
         font-size: 13px;
         color: var(--ortus-text-3);
       }
       article {
         border-block-start: 1px solid var(--ortus-line);
-        padding-block: 18px;
+        padding-block-start: 16px;
       }
       article:first-of-type {
         border-block-start: 0;
         padding-block-start: 0;
       }
       .sender {
-        display: grid;
-        grid-template-columns: 40px minmax(0, 1fr) auto;
-        gap: 0 12px;
+        display: flex;
+        gap: 12px;
         align-items: center;
-        margin-block-end: 18px;
+        margin-block-end: 16px;
       }
-      .sender .avatar {
-        border-radius: 10px;
+      .sender > span {
+        flex: 1;
+        min-inline-size: 0;
       }
       .sender .name {
         font-weight: 600;
-        font-size: 15px;
+        font-size: 14px;
         overflow-wrap: anywhere;
       }
       .sender .address,
@@ -524,6 +652,8 @@ export class OrtusMailInbox extends LitElement {
       }
       .body {
         margin: 0;
+        max-inline-size: 680px;
+        color: var(--ortus-text);
         font: inherit;
         font-size: 15px;
         line-height: 1.6;
@@ -532,6 +662,9 @@ export class OrtusMailInbox extends LitElement {
       }
       .collapsed {
         cursor: pointer;
+      }
+      .collapsed .sender {
+        margin-block-end: 0;
       }
       .collapsed .preview {
         color: var(--ortus-text-3);
@@ -544,61 +677,71 @@ export class OrtusMailInbox extends LitElement {
         display: flex;
         flex-wrap: wrap;
         gap: 10px;
-        margin-block-start: 20px;
+        margin-block-start: 16px;
       }
       .file {
         display: flex;
         align-items: center;
-        gap: 12px;
-        padding: 10px 12px;
+        gap: 10px;
+        min-block-size: 44px;
+        box-sizing: border-box;
+        max-inline-size: 100%;
+        padding-block: 10px;
+        padding-inline: 14px;
         border-radius: 12px;
-        border: 1px solid var(--ortus-line-strong);
+        border: 1px solid var(--ortus-line);
+        background: var(--ortus-surface);
         color: var(--ortus-text);
         text-decoration: none;
         font-size: 14px;
+      }
+      .file:hover {
+        border-color: var(--ortus-line-strong);
+      }
+      .file .kind {
+        flex: none;
+        color: var(--ortus-accent);
+        font-size: 12px;
         font-weight: 600;
       }
+      .file .kind.pdf {
+        color: var(--ortus-orange);
+      }
+      .file .kind.sheet {
+        color: var(--ortus-teal);
+      }
+      .file .file-name {
+        min-inline-size: 0;
+        overflow-wrap: anywhere;
+      }
       .file small {
-        display: block;
+        flex: none;
         color: var(--ortus-text-3);
-        font-weight: 400;
         font-size: 12px;
-      }
-      .badge {
-        display: grid;
-        place-items: center;
-        inline-size: 34px;
-        block-size: 34px;
-        border-radius: 8px;
-        background: #3a1f22;
-        color: var(--ortus-red);
-        font-size: 11px;
-        font-weight: 700;
-      }
-      .badge.doc {
-        background: #232a4d;
-        color: var(--ortus-accent);
       }
       .reply {
         display: flex;
         gap: 10px;
         align-items: center;
-        margin-block-start: 24px;
-        padding-block: 10px;
-        padding-inline: 20px 10px;
-        border-radius: 16px;
+        margin-block-start: auto;
+        padding-block: 8px;
+        padding-inline: 16px 8px;
+        border-radius: 14px;
         border: 1px solid var(--ortus-line-strong);
+        background: var(--ortus-surface);
       }
       .reply textarea {
         flex: 1;
         min-inline-size: 0;
-        min-block-size: 22px;
-        max-block-size: 200px;
+        min-block-size: 24px;
+        max-block-size: 320px;
+        padding-block: 8px;
         border: 0;
         background: none;
         color: var(--ortus-text);
         font: inherit;
         font-size: 15px;
+        line-height: 1.5;
         resize: none;
         field-sizing: content;
       }
@@ -608,15 +751,31 @@ export class OrtusMailInbox extends LitElement {
       .reply:focus-within {
         border-color: var(--ortus-accent);
       }
+      .reply.open {
+        flex-direction: column;
+        align-items: stretch;
+        padding: 12px;
+        padding-inline-start: 16px;
+      }
+      .reply.open textarea {
+        min-block-size: 120px;
+      }
+      .reply .reply-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        justify-content: flex-end;
+      }
       .send {
-        display: grid;
-        place-items: center;
-        inline-size: 40px;
-        block-size: 40px;
-        border-radius: 12px;
+        block-size: 44px;
+        padding-inline: 18px;
+        border-radius: 10px;
         border: 0;
         background: var(--ortus-accent);
         color: var(--ortus-bg);
+        font: inherit;
+        font-size: 14px;
+        font-weight: 600;
         cursor: pointer;
       }
       .send:disabled {
@@ -624,17 +783,34 @@ export class OrtusMailInbox extends LitElement {
         cursor: default;
       }
       .note {
-        margin-block: 12px 0;
-        margin-inline: 0;
+        margin: 0;
         font-size: 14px;
         color: var(--ortus-text-2);
       }
       .note.error {
         color: var(--ortus-red);
       }
+      .agenda {
+        max-inline-size: 520px;
+      }
+      .agenda .head {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        margin-block-end: 12px;
+      }
+      .agenda h2 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      .agenda .date {
+        color: var(--ortus-text-3);
+        font-size: 13px;
+      }
       .events {
         display: grid;
-        gap: 12px;
+        gap: 10px;
         margin: 0;
         padding: 0;
         list-style: none;
@@ -642,10 +818,9 @@ export class OrtusMailInbox extends LitElement {
       .event {
         display: grid;
         gap: 6px;
-        padding-block: 16px;
-        padding-inline: 16px;
+        padding: 16px;
         border-radius: 14px;
-        border: 1px solid transparent;
+        border: 1px solid var(--ortus-line);
         background: var(--ortus-surface);
         color: var(--ortus-text);
         text-decoration: none;
@@ -653,7 +828,7 @@ export class OrtusMailInbox extends LitElement {
       .event.next {
         border-color: var(--ortus-line-strong);
         border-inline-start: 2px solid var(--ortus-accent);
-        background: var(--ortus-surface-2);
+        background: var(--ortus-current);
       }
       .event small {
         font-size: 13px;
@@ -662,26 +837,6 @@ export class OrtusMailInbox extends LitElement {
       .event strong {
         font-size: 15px;
         font-weight: 600;
-      }
-      .filebox {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-      }
-      .filebox .save {
-        block-size: 32px;
-        padding-inline: 10px;
-        border-radius: 8px;
-        border: 1px solid var(--ortus-line-strong);
-        background: transparent;
-        color: var(--ortus-text-2);
-        font: inherit;
-        font-size: 13px;
-        cursor: pointer;
-      }
-      .chip.invite {
-        background: color-mix(in srgb, var(--ortus-teal) 18%, transparent);
-        color: var(--ortus-teal);
       }
       .invite {
         display: grid;
@@ -702,7 +857,7 @@ export class OrtusMailInbox extends LitElement {
         inline-size: 52px;
         block-size: 52px;
         border-radius: 12px;
-        background: var(--ortus-surface-2);
+        background: var(--ortus-current);
       }
       .invite .day small {
         font-size: 12px;
@@ -733,22 +888,8 @@ export class OrtusMailInbox extends LitElement {
         color: var(--ortus-text-2);
         font-size: 14px;
       }
-      .agenda .head {
-        display: flex;
-        justify-content: space-between;
-        align-items: baseline;
-        margin-block-end: 12px;
-      }
-      .agenda h2 {
-        margin: 0;
-        font-size: 15px;
-        font-weight: 600;
-      }
-      .agenda .date {
-        color: var(--ortus-text-3);
-        font-size: 13px;
-      }
       .quiet {
+        margin: 0;
         padding: 18px;
         border-radius: 14px;
         background: var(--ortus-surface);
@@ -757,7 +898,9 @@ export class OrtusMailInbox extends LitElement {
         line-height: 1.5;
       }
       .empty {
-        padding: 40px 24px;
+        margin-inline: 18px;
+        padding-block: 40px;
+        padding-inline: 24px;
         border-radius: 18px;
         border: 1px dashed var(--ortus-line-strong);
         text-align: center;
@@ -774,75 +917,84 @@ export class OrtusMailInbox extends LitElement {
       }
       .skeleton {
         block-size: 64px;
+        margin-block: 0 4px;
+        margin-inline: 18px;
         border-radius: 14px;
         background: var(--ortus-surface);
-      }
-      @media (max-width: 1280px) {
-        .columns {
-          grid-template-columns: 196px 320px minmax(0, 1fr);
-        }
-        .agenda {
-          display: none;
-        }
       }
       .back {
         display: none;
       }
       @media (max-width: 960px) {
-        .top,
         .columns {
           grid-template-columns: minmax(0, 1fr);
-        }
-        .top > .brand {
-          display: none;
         }
         /* The folders are a strip that scrolls sideways above the list. */
         nav.folders {
           flex-direction: row;
           align-items: center;
           gap: 6px;
-          min-inline-size: 0;
+          padding-block: 12px;
+          padding-inline: 16px;
+          border-inline-end: 0;
+          border-block-end: 1px solid var(--ortus-line);
           overflow-x: auto;
           scrollbar-width: none;
         }
-        nav.folders > * {
+        nav.folders > *,
+        .more-folders > * {
           flex: none;
+        }
+        .more-folders {
+          flex-direction: row;
+          gap: 6px;
+          padding-inline-start: 0;
+        }
+        .more-folders[hidden] {
+          display: none;
         }
         nav.folders .new {
           margin-block-end: 0;
         }
         nav.folders .folder {
-          gap: 8px;
           block-size: 44px;
         }
         .labels-head {
           display: none;
         }
-        .reader {
-          padding: 20px;
+        section.list {
+          border-inline-end: 0;
         }
       }
       /* A phone: the list, or the thread with a way back to it. */
       @media (max-width: 720px) {
-        .top {
-          padding-inline: 16px;
-        }
-        .columns {
-          padding-block: 12px 20px;
-          padding-inline: 16px;
-          gap: 12px;
-        }
         .columns.reading nav.folders,
-        .columns.reading .list,
+        .columns.reading section.list,
         .columns:not(.reading) .reader {
           display: none;
+        }
+        .list-head {
+          padding-inline: 16px;
+        }
+        .search {
+          margin-inline: 16px;
+          block-size: 44px;
+        }
+        .catchup,
+        .empty,
+        .skeleton {
+          margin-inline: 16px;
+        }
+        .item {
+          padding-inline: 16px;
         }
         .back {
           display: inline-flex;
           align-items: center;
+          align-self: flex-start;
           gap: 6px;
           block-size: 44px;
-          margin-block: -8px 8px;
+          margin-block: -8px 0;
           margin-inline: -8px 0;
           padding-inline: 8px 12px;
           border: 0;
@@ -857,45 +1009,27 @@ export class OrtusMailInbox extends LitElement {
           scale: -1 1;
         }
         .reader {
-          padding: 16px;
-          border-radius: 14px;
-        }
-        .reader .title {
-          flex-wrap: wrap;
-          gap: 8px;
+          padding-block: 16px;
+          padding-inline: 16px;
         }
         .reader h2 {
           font-size: 20px;
           flex: 1 1 100%;
         }
-        .actions {
-          flex-wrap: wrap;
-        }
         .icon,
+        .text-button,
         .send {
-          inline-size: 44px;
+          min-inline-size: 44px;
           block-size: 44px;
         }
-        .tab {
-          block-size: 44px;
-        }
-        .item {
-          padding: 10px 8px;
-          gap: 2px 12px;
-        }
-        .chip {
-          max-inline-size: 120px;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          vertical-align: middle;
+        .menu {
+          min-inline-size: min(260px, calc(100vw - 32px));
         }
         .menu button {
           min-block-size: 44px;
-          align-items: center;
         }
         .banner,
-        .invite .answers,
-        .meta {
+        .invite .answers {
           flex-wrap: wrap;
         }
         .sender .address {
@@ -904,23 +1038,12 @@ export class OrtusMailInbox extends LitElement {
           text-overflow: ellipsis;
           white-space: nowrap;
         }
-        .filebox {
-          flex-wrap: wrap;
-          max-inline-size: 100%;
-        }
         .file {
           min-inline-size: 0;
-          overflow-wrap: anywhere;
-        }
-        .filebox .save {
-          block-size: 44px;
         }
         .reply {
           padding-inline: 14px 6px;
           padding-block: 6px;
-        }
-        .catchup {
-          padding: 16px;
         }
       }
     `,
@@ -943,30 +1066,26 @@ export class OrtusMailInbox extends LitElement {
   @state() private replyNote: { error: boolean; text: string } | null = null;
   @state() private sending = false;
   @state() private scheduled: { id: string; emailId: string; sendAt: string; ortusState: string; ortusError: string | null }[] = [];
-  @state() private snoozeOpen = false;
+  /** Which menu is open: the list's Filter, the thread's Snooze or More. */
+  @state() private menu: "filter" | "snooze" | "more" | null = null;
+  /** "More folders" opened or closed by hand (null: open when one of them is shown). */
+  @state() private moreFolders: boolean | null = null;
+  /** The reply opened out from its one line. */
+  @state() private replyOpen = false;
+  /** What is in Needs you (ids, newest first), and the installation's own mail domains. */
+  @state() private needs: string[] = [];
+  @state() private domains: string[] = [];
 
-  /** The snooze menu: arrows move, Escape closes it back to its button. */
-  private snoozeKeys(event: KeyboardEvent): void {
-    const menu = event.currentTarget as HTMLElement;
-    const items = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')];
-    if (event.key === "Escape") {
-      event.preventDefault();
-      this.snoozeOpen = false;
-      menu.parentElement?.querySelector<HTMLElement>("button[aria-haspopup]")?.focus();
-      return;
-    }
-    const at = items.indexOf(event.composedPath()[0] as HTMLElement);
-    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[event.key];
-    if (to === undefined || !items.length) return;
-    event.preventDefault();
-    items[(to + items.length) % items.length]?.focus();
-  }
+  private closeMenu = (): void => {
+    this.menu = null;
+  };
 
   protected override updated(changed: Map<PropertyKey, unknown>): void {
     super.updated?.(changed);
-    // The snooze menu that just opened puts focus on its first time.
-    if (changed.has("snoozeOpen") && this.snoozeOpen) this.renderRoot.querySelector<HTMLElement>('.snooze [role="menuitem"]')?.focus();
+    // A menu that just opened puts focus on its first item.
+    if (changed.has("menu") && this.menu) focusFirstItem(this.renderRoot, `.${this.menu}-menu`);
   }
+
   /** Today's events, from the calendar (null: no calendar app). */
   @state() private agenda: AgendaItem[] | null = null;
   @state() private now = Date.now();
@@ -1001,8 +1120,10 @@ export class OrtusMailInbox extends LitElement {
   }
 
   private readonly onPop = (): void => {
+    // Compose opens over the inbox: the place behind it stays as it was.
+    if (location.pathname !== "/mail") return;
     this.place = readPlace();
-    void this.load();
+    void this.load(true);
   };
 
   private async start(): Promise<void> {
@@ -1061,38 +1182,44 @@ export class OrtusMailInbox extends LitElement {
     const ticket = ++this.loads;
     try {
       if (!quiet) this.failed = false;
-      const first = await jmap([
-        ["Mailbox/get", {}, "b"],
-        ["EmailSubmission/get", { ids: null }, "sub"],
-        ["Email/query", { filter: { notKeyword: "$deleted" }, limit: 500 }, "k"],
-        ["Email/get", { "#ids": { resultOf: "k", name: "Email/query", path: "/ids" }, properties: ["keywords"] }, "kw"],
+      const [first, needs] = await Promise.all([
+        jmap([
+          ["Mailbox/get", {}, "b"],
+          ["EmailSubmission/get", { ids: null }, "sub"],
+          ["Email/query", { filter: { notKeyword: "$deleted" }, limit: 500 }, "k"],
+          ["Email/get", { "#ids": { resultOf: "k", name: "Email/query", path: "/ids" }, properties: ["keywords"] }, "kw"],
+        ]),
+        call<{ ids: string[]; domains: string[] }>("GET", "/mail/needs-you").catch(() => ({ ids: [] as string[], domains: this.domains })),
       ]);
       if (ticket !== this.loads) return;
+      this.needs = needs.ids;
+      this.domains = needs.domains;
       this.boxes = (first.b!.list as Mailbox[]) ?? [];
       const seen = new Set<string>();
       for (const e of (first.kw!.list as Email[]) ?? []) for (const l of labelsOf(e)) seen.add(l);
       this.labels = [...seen].sort();
       this.scheduled = (first.sub!.list as OrtusMailInbox["scheduled"]) ?? [];
-      const inbox = this.boxId("inbox");
-      const answers = await jmap([
-        ["Email/query", { filter: this.filter(), sort: [{ property: "receivedAt", isAscending: false }], collapseThreads: true, limit: 100 }, "q"],
-        ["Email/get", { "#ids": { resultOf: "q", name: "Email/query", path: "/ids" }, properties: LIST_PROPERTIES }, "l"],
-        ["Email/query", { filter: { operator: "AND", conditions: [{ inMailbox: inbox }, { ortusCategory: "important" }, { notKeyword: "$seen" }] }, limit: 20 }, "c"],
-        ["Email/get", { "#ids": { resultOf: "c", name: "Email/query", path: "/ids" }, properties: ["from", "to", "receivedAt", "subject", "ortusInvite"] }, "cl"],
-      ]);
-      if (ticket !== this.loads) return;
-      let emails = (answers.l!.list as Email[]) ?? [];
-      if (this.place.box === "scheduled" && !this.place.q && !this.place.label) {
-        const ids = this.scheduled.map((x) => x.emailId);
+      const byId = !this.place.q && !this.place.label && (this.place.box === "scheduled" || this.place.box === "needs");
+      let emails: Email[];
+      if (byId) {
+        // Scheduled and Needs you are lists of messages, not folders.
+        // At most what one Email/get takes (500).
+        const ids = (this.place.box === "needs" ? this.needs : this.scheduled.map((x) => x.emailId)).slice(0, 500);
         const got = ids.length ? await jmap([["Email/get", { ids, properties: LIST_PROPERTIES }, "s"]]) : { s: { list: [] } };
         if (ticket !== this.loads) return;
-        emails = (got.s!.list as Email[]) ?? [];
+        emails = ((got.s!.list as Email[]) ?? []).sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
+      } else {
+        const answers = await jmap([
+          ["Email/query", { filter: this.filter(), sort: [{ property: "receivedAt", isAscending: false }], collapseThreads: true, limit: 100 }, "q"],
+          ["Email/get", { "#ids": { resultOf: "q", name: "Email/query", path: "/ids" }, properties: LIST_PROPERTIES }, "l"],
+        ]);
+        if (ticket !== this.loads) return;
+        emails = (answers.l!.list as Email[]) ?? [];
       }
-      if (this.place.only) emails = emails.filter((e) => this.place.only!.includes(e.id));
       this.emails = emails;
-      const mine = this.person?.email.toLowerCase();
-      this.catchUp = ((answers.cl!.list as Email[]) ?? []).filter((e) => (e.to ?? []).some((a) => a.email?.toLowerCase() === mine) || waiting(e.ortusInvite));
-      if (this.place.box === "inbox" && this.catchSince === null) {
+      // The catch-up card sits on top of Needs you, and tells what is in it.
+      this.catchUp = this.place.box === "needs" && byId ? emails : this.catchUp;
+      if (this.place.box === "needs" && this.catchSince === null) {
         void call<{ since: number; alerts: { title: string; path: string }[] }>("GET", "/mail/catch-up")
           .then((r) => {
             this.catchSince = r.since;
@@ -1175,7 +1302,9 @@ export class OrtusMailInbox extends LitElement {
       // The newest and the unread are open; the rest folded.
       this.expanded = new Set(messages.filter((m, i) => i === messages.length - 1 || !m.keywords.$seen).map((m) => m.id));
       this.replyText = "";
+      this.replyOpen = false;
       this.replyNote = null;
+      this.menu = null;
     }
     this.thread = messages;
     void this.findOverlaps(messages);
@@ -1214,37 +1343,29 @@ export class OrtusMailInbox extends LitElement {
   private folderTitle(): string {
     if (this.place.q) return t(this.localize, "searchResults");
     if (this.place.label) return this.label(this.place.label);
-    const folder = FOLDERS.find((f) => f.role === this.place.box);
+    const folder = [...FOLDERS, ...MORE_FOLDERS].find((f) => f.role === this.place.box);
     if (folder) return t(this.localize, folder.key);
     return this.boxes.find((b) => b.id === this.place.box)?.name ?? t(this.localize, "inbox");
   }
 
   override render() {
     return html`
-      <div class="top">
-        <span class="brand"></span>
-        <form class="search" role="search" @submit=${this.search}>
-          ${ICON_SEARCH}
-          <label class="sr" for="q">${t(this.localize, "searchMail")}</label>
-          <input id="q" name="q" type="search" .value=${this.place.q} placeholder=${t(this.localize, "searchMail")} autocomplete="off" />
-        </form>
-      </div>
       <div class="columns ${this.place.thread ? "reading" : ""}">
         ${this.folders()}
         <section class="list" aria-labelledby="list-title">
-          <h1 id="list-title" class="sr">${this.folderTitle()}</h1>
-          ${this.place.box === "inbox" && !this.place.q && !this.place.label ? this.catchUpCard() : nothing}
-          ${this.place.box === "inbox" && !this.place.q && !this.place.label ? this.tabs() : nothing}
+          <div class="list-head">
+            <h1 id="list-title" dir="auto">${this.folderTitle()}</h1>
+            ${this.place.box === "inbox" && !this.place.q && !this.place.label ? this.filterMenu() : nothing}
+          </div>
+          <form class="search" role="search" @submit=${this.search}>
+            ${ICON_SEARCH}
+            <label class="sr" for="q">${t(this.localize, "searchMail")}</label>
+            <input id="q" name="q" type="search" .value=${this.place.q} placeholder=${t(this.localize, "searchMail")} autocomplete="off" />
+          </form>
+          ${this.place.box === "needs" && !this.place.q && !this.place.label ? this.catchUpCard() : nothing}
           ${this.items()}
         </section>
         ${this.reader()}
-        <aside class="agenda" aria-labelledby="agenda-title">
-          <div class="head">
-            <h2 id="agenda-title">${t(this.localize, "agendaToday")}</h2>
-            <span class="date">${new Intl.DateTimeFormat(document.documentElement.lang || "en", { weekday: "short", day: "numeric", month: "short" }).format(new Date())}</span>
-          </div>
-          ${this.renderAgenda()}
-        </aside>
       </div>
     `;
   }
@@ -1252,37 +1373,56 @@ export class OrtusMailInbox extends LitElement {
   private search(event: SubmitEvent): void {
     event.preventDefault();
     const q = String(new FormData(event.target as HTMLFormElement).get("q") ?? "").trim();
-    this.go({ q, label: null, thread: null, only: null });
+    this.go({ q, label: null, thread: null });
+  }
+
+  /** A sender outside the installation's own mail domains (none known: nobody is). */
+  private outside(address: string | null | undefined): boolean {
+    const domain = (address ?? "").split("@")[1]?.toLowerCase();
+    if (!domain || !this.domains.length) return false;
+    return !this.domains.some((d) => domain === d || domain.endsWith(`.${d}`));
+  }
+
+  private outsideBadge(address: string | null | undefined) {
+    return this.outside(address) ? html`<span class="outside-badge">${t(this.localize, "outsideBadge")}</span>` : nothing;
   }
 
   private folders() {
-    const count = (role: string, kind: "unread" | "total" | null) => {
-      const b = this.boxes.find((x) => x.role === role);
-      const n = role === "scheduled" ? this.scheduled.length : !b || !kind ? 0 : kind === "unread" ? b.unreadEmails : b.totalEmails;
+    const count = (f: Folder) => {
+      const b = this.boxes.find((x) => x.role === f.role);
+      const n = f.count === "needs" ? this.needs.length : f.role === "scheduled" ? this.scheduled.length : !b || !f.count ? 0 : f.count === "unread" ? b.unreadEmails : b.totalEmails;
       return n > 0 ? html`<span class="count">${n}</span>` : nothing;
     };
     const current = (role: string) => (!this.place.q && !this.place.label && this.place.box === role ? "page" : nothing);
     const own = this.boxes.filter((b) => !b.role);
+    const folder = (f: Folder) => html`<button class="folder" aria-current=${current(f.role)} @click=${() => this.go({ box: f.role, label: null, q: "", thread: null, tab: "important" })}>
+      <span>${t(this.localize, f.key)}</span>${count(f)}
+    </button>`;
+    // Open by hand, or because the folder shown is one of them.
+    const showing = MORE_FOLDERS.some((f) => f.role === this.place.box) || own.some((b) => b.id === this.place.box);
+    const open = this.moreFolders ?? showing;
     return html`
       <nav class="folders" aria-label=${t(this.localize, "folders")}>
         <a class="new" href="/mail/compose" @click=${(e: Event) => {
           e.preventDefault();
           navigate("/mail/compose");
         }}>${t(this.localize, "newMessage")}</a>
-        ${FOLDERS.map(
-          (f) => html`<button class="folder" aria-current=${current(f.role)} @click=${() => this.go({ box: f.role, label: null, q: "", thread: null, only: null, tab: "important" })}>
-            <span>${t(this.localize, f.key)}</span>${count(f.role, f.count)}
-          </button>`,
-        )}
-        ${own.map(
-          (b) => html`<button class="folder" aria-current=${current(b.id)} @click=${() => this.go({ box: b.id, label: null, q: "", thread: null, only: null })}>
-            <span>${b.name}</span>${b.unreadEmails ? html`<span class="count">${b.unreadEmails}</span>` : nothing}
-          </button>`,
-        )}
+        ${FOLDERS.map(folder)}
+        <button class="folder more-toggle" aria-expanded=${open ? "true" : "false"} aria-controls="more-folders" @click=${() => (this.moreFolders = !open)}>
+          <span>${t(this.localize, "moreFolders")}</span>${ICON_CHEVRON}
+        </button>
+        <div class="more-folders" id="more-folders" ?hidden=${!open}>
+          ${MORE_FOLDERS.map(folder)}
+          ${own.map(
+            (b) => html`<button class="folder" aria-current=${current(b.id)} @click=${() => this.go({ box: b.id, label: null, q: "", thread: null })}>
+              <span>${b.name}</span>${b.unreadEmails ? html`<span class="count">${b.unreadEmails}</span>` : nothing}
+            </button>`,
+          )}
+        </div>
         ${this.labels.length
           ? html`<h2 class="labels-head">${t(this.localize, "labels")}</h2>
               ${this.labels.map(
-                (l) => html`<button class="folder" aria-current=${this.place.label === l ? "page" : nothing} @click=${() => this.go({ label: l, q: "", thread: null, only: null })}>
+                (l) => html`<button class="folder" aria-current=${this.place.label === l ? "page" : nothing} @click=${() => this.go({ label: l, q: "", thread: null })}>
                   <span class="name"><span class="dot ${tone(l)}" aria-hidden="true"></span>${this.label(l)}</span>
                 </button>`,
               )}`
@@ -1311,19 +1451,28 @@ export class OrtusMailInbox extends LitElement {
       <section class="catchup" aria-labelledby="catchup-title">
         <p class="head"><strong id="catchup-title">${t(this.localize, "catchUp")}</strong> · ${t(this.localize, "catchUpSince", { time: since })}</p>
         <p>${parts.join(" ")}</p>
-        ${this.catchUp.length ? html`<button class="button" @click=${() => this.go({ only: this.catchUp.map((e) => e.id), thread: null })}>${t(this.localize, "showThe", { count: this.catchUp.length })}</button>` : nothing}
       </section>
     `;
   }
 
-  private tabs() {
+  /** The Filter menu: which of the inbox's mail is listed (people, machines, lists). */
+  private filterMenu() {
+    const open = this.menu === "filter";
+    const chosen = TABS.find((x) => x.id === this.place.tab) ?? TABS[0];
     return html`
-      <div class="tabs" role="tablist" aria-label=${t(this.localize, "inbox")}>
-        ${TABS.map(
-          (tab) => html`<button class="tab" role="tab" aria-selected=${this.place.tab === tab.id ? "true" : "false"} @click=${() => this.go({ tab: tab.id, thread: null, only: null })}>
-            ${t(this.localize, tab.key)}
-          </button>`,
-        )}
+      <span class="filtered">${t(this.localize, chosen.key)}</span>
+      <div class="wrap" @focusout=${(e: FocusEvent) => closeOnLeave(e, this.closeMenu)}>
+        <button class="icon" aria-label=${t(this.localize, "filter")} title=${t(this.localize, "filter")} aria-haspopup="menu" aria-expanded=${open ? "true" : "false"} @click=${() => (this.menu = open ? null : "filter")}>${ICON_FILTER}</button>
+        ${open
+          ? html`<div class="menu filter-menu" role="menu" @mousedown=${(e: Event) => e.preventDefault()} aria-label=${t(this.localize, "filter")} @keydown=${(e: KeyboardEvent) => menuKeys(e, this.closeMenu)}>
+              ${TABS.map(
+                (tab) => html`<button role="menuitemradio" aria-checked=${this.place.tab === tab.id ? "true" : "false"} @click=${() => {
+                  this.menu = null;
+                  this.go({ tab: tab.id, thread: null });
+                }}>${t(this.localize, tab.key)}</button>`,
+              )}
+            </div>`
+          : nothing}
       </div>
     `;
   }
@@ -1332,26 +1481,38 @@ export class OrtusMailInbox extends LitElement {
     if (this.failed) return html`<div class="empty" role="alert"><h3>${t(this.localize, "loadFailed")}</h3><p><button class="button" @click=${() => this.load()}>${t(this.localize, "tryAgain")}</button></p></div>`;
     if (!this.emails) return html`<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>`;
     if (!this.emails.length) {
+      const needs = this.place.box === "needs" && !this.place.q && !this.place.label;
       return html`<div class="empty" role="status">
-        <h3>${this.place.q ? t(this.localize, "noResults", { q: this.place.q }) : this.place.box === "inbox" ? t(this.localize, "empty") : t(this.localize, "emptyFolder")}</h3>
-        <p>${this.place.q ? t(this.localize, "noResultsLead") : t(this.localize, "emptyLead")}</p>
+        <h3>${this.place.q ? t(this.localize, "noResults", { q: this.place.q }) : needs ? t(this.localize, "needsYouEmpty") : this.place.box === "inbox" ? t(this.localize, "empty") : t(this.localize, "emptyFolder")}</h3>
+        <p>${this.place.q ? t(this.localize, "noResultsLead") : needs ? t(this.localize, "needsYouEmptyLead") : t(this.localize, "emptyLead")}</p>
       </div>`;
     }
     const sent = ["sent", "drafts", "scheduled"].includes(this.place.box);
-    return html`<ul class="list" role="list">
+    return html`<ul class="items" role="list">
       ${repeat(
         this.emails,
         (e) => e.id,
         (e) => {
-          const person = sent ? who(e.to?.[0]) : who(e.from?.[0]);
+          const address = sent ? e.to?.[0] : e.from?.[0];
+          const person = who(address);
           const labels = labelsOf(e);
+          const marker =
+            sent && deliveryState(e.ortusDelivery)
+              ? html`<span class="chip ${deliveryState(e.ortusDelivery)}">${t(this.localize, deliveryState(e.ortusDelivery) === "failed" ? "deliveryFailedShort" : "deliveryTryingShort")}</span>`
+              : waiting(e.ortusInvite)
+                ? html`<span class="chip invite">${t(this.localize, "invite")}</span>`
+                : labels[0]
+                  ? html`<span class="chip ${tone(labels[0])}">${this.label(labels[0])}</span>`
+                  : nothing;
           return html`<li>
             <button class="item ${e.keywords.$seen ? "" : "unread"}" aria-current=${this.place.thread === e.threadId ? "true" : nothing} @click=${() => (this.place.box === "drafts" ? navigate(`/mail/compose?draft=${encodeURIComponent(e.id)}`) : this.go({ thread: e.threadId }))}>
-              <ortus-avatar class="avatar ${tone(person)}" aria-hidden="true" .name=${person} .email=${(sent ? e.to?.[0] : e.from?.[0])?.email ?? ""}></ortus-avatar>
-              <span class="from" dir="auto">${e.keywords.$seen ? nothing : html`<span class="sr">${t(this.localize, "unread")}</span>`}${person || t(this.localize, "noSender")}</span>
-              <span class="time">${this.timeFor(e)}</span>
+              <span class="line">
+                <span class="from" dir="auto">${e.keywords.$seen ? nothing : html`<span class="sr">${t(this.localize, "unread")}</span>`}${person || t(this.localize, "noSender")}</span>
+                ${sent ? nothing : this.outsideBadge(address?.email)}
+                <span class="time">${this.timeFor(e)}</span>
+              </span>
               <span class="subject" dir="auto">${e.subject || t(this.localize, "noSubject")}</span>
-              <span>${sent && deliveryState(e.ortusDelivery) ? html`<span class="chip ${deliveryState(e.ortusDelivery)}">${t(this.localize, deliveryState(e.ortusDelivery) === "failed" ? "deliveryFailedShort" : "deliveryTryingShort")}</span>` : waiting(e.ortusInvite) ? html`<span class="chip invite">${t(this.localize, "invite")}</span>` : labels[0] ? html`<span class="chip ${tone(labels[0])}">${this.label(labels[0])}</span>` : nothing}</span>
+              <span class="line"><span class="snippet" dir="auto">${e.preview}</span>${marker}</span>
             </button>
           </li>`;
         },
@@ -1367,31 +1528,42 @@ export class OrtusMailInbox extends LitElement {
   private reader() {
     const thread = this.thread;
     if (!thread?.length) {
+      // No mail open: the day's agenda takes the reader's place.
       return html`<section class="reader" aria-label=${t(this.localize, "reading")}>
         ${this.backButton()}
-        <p class="quiet">${t(this.localize, "nothingSelected")}</p>
+        <section class="agenda" aria-labelledby="agenda-title">
+          <div class="head">
+            <h2 id="agenda-title">${t(this.localize, "agendaToday")}</h2>
+            <span class="date">${new Intl.DateTimeFormat(document.documentElement.lang || "en", { weekday: "short", day: "numeric", month: "short" }).format(new Date(this.now))}</span>
+          </div>
+          ${this.renderAgenda()}
+        </section>
+        <p class="note">${t(this.localize, "nothingSelected")}</p>
       </section>`;
     }
     const last = thread[thread.length - 1]!;
     const people = new Set(thread.flatMap((m) => [...(m.from ?? []), ...(m.to ?? [])].map((a) => a.email?.toLowerCase())).filter(Boolean));
     const labels = [...new Set(thread.flatMap(labelsOf))];
-    const inTrash = Boolean(this.boxId("trash") && last.mailboxIds[this.boxId("trash")!]);
+    const replyName = who(last.replyTo?.[0] ?? last.from?.[0]);
     return html`
       <section class="reader" aria-labelledby="thread-title">
         ${this.backButton()}
         <div class="title">
           <h2 id="thread-title" dir="auto">${last.subject || t(this.localize, "noSubject")}</h2>
           <div class="actions">
-            <div class="snooze">
-              <button class="icon" aria-label=${t(this.localize, "snooze")} title=${t(this.localize, "snooze")} aria-haspopup="menu" aria-expanded=${this.snoozeOpen ? "true" : "false"} @click=${() => (this.snoozeOpen = !this.snoozeOpen)}>${ICON_CLOCK}</button>
-              ${this.snoozeOpen
-                ? html`<div class="menu" role="menu" aria-label=${t(this.localize, "snooze")} @keydown=${this.snoozeKeys}>
+            <button class="text-button" title=${t(this.localize, "archiveIt")} @click=${() => this.move("archive")}>${t(this.localize, "done")}</button>
+            <div class="wrap" @focusout=${(e: FocusEvent) => closeOnLeave(e, this.closeMenu)}>
+              <button class="text-button" aria-haspopup="menu" aria-expanded=${this.menu === "snooze" ? "true" : "false"} @click=${() => (this.menu = this.menu === "snooze" ? null : "snooze")}>${t(this.localize, "snooze")}</button>
+              ${this.menu === "snooze"
+                ? html`<div class="menu snooze-menu" role="menu" @mousedown=${(e: Event) => e.preventDefault()} aria-label=${t(this.localize, "snooze")} @keydown=${(e: KeyboardEvent) => menuKeys(e, this.closeMenu)}>
                     ${snoozeTimes().map((s) => html`<button role="menuitem" @click=${() => this.snooze(s.at)}>${t(this.localize, s.key)}<small>${this.when(s.at.toISOString())}</small></button>`)}
                   </div>`
                 : nothing}
             </div>
-            <button class="icon" aria-label=${t(this.localize, "archiveIt")} title=${t(this.localize, "archiveIt")} @click=${() => this.move("archive")}>${ICON_ARCHIVE}</button>
-            <button class="icon" aria-label=${t(this.localize, inTrash ? "deleteForever" : "moveToTrash")} title=${t(this.localize, inTrash ? "deleteForever" : "moveToTrash")} @click=${() => (inTrash ? this.destroy() : this.move("trash"))}>${ICON_TRASH}</button>
+            <div class="wrap" @focusout=${(e: FocusEvent) => closeOnLeave(e, this.closeMenu)}>
+              <button class="icon" aria-label=${t(this.localize, "moreActions")} title=${t(this.localize, "moreActions")} aria-haspopup="menu" aria-expanded=${this.menu === "more" ? "true" : "false"} @click=${() => (this.menu = this.menu === "more" ? null : "more")}><span aria-hidden="true">⋯</span></button>
+              ${this.menu === "more" ? this.moreMenu(thread, last) : nothing}
+            </div>
           </div>
         </div>
         <p class="meta">
@@ -1400,14 +1572,78 @@ export class OrtusMailInbox extends LitElement {
         </p>
         ${this.banner(last)}
         ${thread.map((m) => this.message(m))}
-        <form class="reply" @submit=${this.reply}>
-          <label class="sr" for="reply">${t(this.localize, "replyTo", { name: who(last.replyTo?.[0] ?? last.from?.[0]) })}</label>
-          <textarea id="reply" rows="1" .value=${this.replyText} placeholder=${t(this.localize, "replyTo", { name: who(last.replyTo?.[0] ?? last.from?.[0]).split(" ")[0] ?? "" })} @input=${(e: InputEvent) => (this.replyText = (e.target as HTMLTextAreaElement).value)}></textarea>
-          <button class="send" type="submit" aria-label=${t(this.localize, "send")} ?disabled=${this.sending || !this.replyText.trim()}>${ICON_SEND}</button>
+        <form class="reply ${this.replyOpen ? "open" : ""}" @submit=${this.reply}>
+          <label class="sr" for="reply">${t(this.localize, "replyTo", { name: replyName })}</label>
+          <textarea
+            id="reply"
+            rows="1"
+            dir="auto"
+            .value=${this.replyText}
+            placeholder=${t(this.localize, "replyTo", { name: replyName.split(" ")[0] ?? "" })}
+            @focus=${() => (this.replyOpen = true)}
+            @keydown=${(e: KeyboardEvent) => {
+              if (e.key === "Escape" && !this.replyText.trim()) {
+                this.replyOpen = false;
+                (e.target as HTMLTextAreaElement).blur();
+              }
+            }}
+            @input=${(e: InputEvent) => (this.replyText = (e.target as HTMLTextAreaElement).value)}
+          ></textarea>
+          ${this.replyOpen
+            ? html`<div class="reply-actions">
+                <button class="text-button" type="button" @click=${() => this.replyInCompose(last)}>${t(this.localize, "openInCompose")}</button>
+                <button class="send" type="submit" ?disabled=${this.sending || !this.replyText.trim()}>${t(this.localize, "send")}</button>
+              </div>`
+            : html`<button class="send" type="button" @click=${() => {
+                this.replyOpen = true;
+                void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLTextAreaElement>("#reply")?.focus());
+              }}>${t(this.localize, "reply")}</button>`}
         </form>
         ${this.replyNote ? html`<p class="note ${this.replyNote.error ? "error" : ""}" role=${this.replyNote.error ? "alert" : "status"}>${this.replyNote.text}</p>` : nothing}
       </section>
     `;
+  }
+
+  /** The thread's other actions: move, labels, junk, trash, files to Drive. */
+  private moreMenu(thread: Email[], last: Email) {
+    const inBox = (role: string) => Boolean(this.boxId(role) && last.mailboxIds[this.boxId(role)!]);
+    const inTrash = inBox("trash");
+    const inJunk = inBox("junk");
+    const own = this.boxes.filter((b) => !b.role && !last.mailboxIds[b.id]);
+    const labels = this.labels;
+    const files = this.hasDrive ? thread.flatMap((m) => (m.attachments ?? []).filter((a) => !(m.ortusInvite && (a.type ?? "").toLowerCase().startsWith("text/calendar")))) : [];
+    const act = (fn: () => unknown) => () => {
+      this.menu = null;
+      void fn();
+    };
+    return html`<div class="menu more-menu" role="menu" @mousedown=${(e: Event) => e.preventDefault()} aria-label=${t(this.localize, "moreActions")} @keydown=${(e: KeyboardEvent) => menuKeys(e, this.closeMenu)}>
+      ${inBox("inbox") ? nothing : html`<button role="menuitem" @click=${act(() => this.move("inbox"))}>${t(this.localize, "moveTo", { folder: t(this.localize, "inbox") })}</button>`}
+      ${inBox("archive") ? nothing : html`<button role="menuitem" @click=${act(() => this.move("archive"))}>${t(this.localize, "moveTo", { folder: t(this.localize, "archive") })}</button>`}
+      ${own.map((b) => html`<button role="menuitem" @click=${act(() => this.moveToBox(b.id))}>${t(this.localize, "moveTo", { folder: b.name })}</button>`)}
+      ${labels.length
+        ? html`<hr /><span class="menu-head" aria-hidden="true">${t(this.localize, "labels")}</span>
+            ${labels.map((l) => {
+              const on = thread.some((m) => m.keywords[l]);
+              return html`<button role="menuitemcheckbox" aria-checked=${on ? "true" : "false"} @click=${act(() => this.setLabel(l, !on))}>${this.label(l)}</button>`;
+            })}`
+        : nothing}
+      <hr />
+      <button role="menuitem" @click=${act(() => this.junk(!inJunk))}>${t(this.localize, inJunk ? "notJunk" : "reportJunk")}</button>
+      <button role="menuitem" @click=${act(() => (inTrash ? this.destroy() : this.move("trash")))}>${t(this.localize, inTrash ? "deleteForever" : "moveToTrash")}</button>
+      ${files.length
+        ? html`<hr />
+            ${files.map((a) => html`<button role="menuitem" @click=${act(() => this.saveToDrive(a.blobId, a.name ?? "attachment", a.type))}>${t(this.localize, "saveToDriveNamed", { name: a.name ?? t(this.localize, "attachment") })}</button>`)}`
+        : nothing}
+    </div>`;
+  }
+
+  /** A file's kind for its card: PDF, a sheet, a document, else its ending. */
+  private kind(name: string | null, type: string): { text: string; tone: string } {
+    const ext = (name ?? "").includes(".") ? (name ?? "").split(".").pop()!.toUpperCase().slice(0, 4) : "";
+    const mime = (type ?? "").toLowerCase();
+    if (ext === "PDF" || mime === "application/pdf") return { text: "PDF", tone: "pdf" };
+    if (["XLSX", "XLS", "ODS", "CSV"].includes(ext) || mime.includes("spreadsheet")) return { text: ext || t(this.localize, "kindSheet"), tone: "sheet" };
+    return { text: ext || t(this.localize, "fileKind"), tone: "" };
   }
 
   private message(m: Email) {
@@ -1430,10 +1666,9 @@ export class OrtusMailInbox extends LitElement {
       <div class="sender">
         <ortus-avatar class="avatar ${tone(name)}" aria-hidden="true" .name=${name} .email=${from?.email ?? ""}></ortus-avatar>
         <span>
-          <span class="name">${name}</span> <span class="address">${from?.email ?? ""}</span>
-          <div class="to">${to ? t(this.localize, "toNames", { names: to }) : nothing}${m.ortusVerified ? html` · <span class="verified">${t(this.localize, "verifiedSender")}</span>` : nothing}</div>
+          <span class="name" dir="auto">${name}</span>${this.outsideBadge(from?.email)} <span class="address">${from?.email ?? ""}</span>
+          <div class="to">${to ? html`${t(this.localize, "toNames", { names: to })} · ` : nothing}${this.when(m.receivedAt)}${m.ortusVerified ? html` · <span class="verified">${t(this.localize, "verifiedSender")}</span>` : nothing}</div>
         </span>
-        <span class="time">${this.when(m.receivedAt)}</span>
       </div>
       <p class="body" dir="auto">${m.ortusText ?? m.preview}</p>
       ${m.ortusInvite ? this.inviteCard(m, m.ortusInvite) : nothing}
@@ -1441,16 +1676,12 @@ export class OrtusMailInbox extends LitElement {
       ${files.length
         ? html`<div class="files">
             ${files.map((a) => {
-              const ext = (a.name ?? "").split(".").pop()?.toUpperCase().slice(0, 4) || "FILE";
-              return html`<span class="filebox"
-                ><a class="file" href="/api/v1/mail/web/download/${encodeURIComponent(a.blobId)}/${encodeURIComponent(a.name ?? "file")}" download=${a.name ?? "file"}>
-                  <span class="badge ${ext === "PDF" ? "" : "doc"}" aria-hidden="true">${ext}</span>
-                  <span>${a.name ?? t(this.localize, "attachment")}<small>${this.size(a.size)}</small></span>
-                </a>
-                ${this.hasDrive
-                  ? html`<button class="save" @click=${() => this.saveToDrive(a.blobId, a.name ?? "attachment", a.type)} aria-label=${t(this.localize, "saveToDriveNamed", { name: a.name ?? "" })}>${t(this.localize, "saveToDrive")}</button>`
-                  : nothing}</span
-              >`;
+              const kind = this.kind(a.name, a.type);
+              return html`<a class="file" href="/api/v1/mail/web/download/${encodeURIComponent(a.blobId)}/${encodeURIComponent(a.name ?? "file")}" download=${a.name ?? "file"}>
+                <span class="kind ${kind.tone}">${kind.text}</span>
+                <span class="file-name" dir="auto">${a.name ?? t(this.localize, "attachment")}</span>
+                <small>${this.size(a.size)}</small>
+              </a>`;
             })}
           </div>`
         : nothing}
@@ -1566,7 +1797,7 @@ export class OrtusMailInbox extends LitElement {
   }
 
   private async snooze(at: Date): Promise<void> {
-    this.snoozeOpen = false;
+    this.menu = null;
     if (!this.thread) return;
     const update: Record<string, unknown> = {};
     const until = at.toISOString().replace(/\.\d+Z$/, "Z");
@@ -1586,11 +1817,43 @@ export class OrtusMailInbox extends LitElement {
   /** Moves the open thread's messages here out of the folder shown. */
   private async move(role: string): Promise<void> {
     const target = this.boxId(role);
-    if (!target || !this.thread) return;
+    if (target) await this.moveToBox(target);
+  }
+
+  /** Moves the open thread's messages to the mailbox `target`. */
+  private async moveToBox(target: string): Promise<void> {
+    if (!this.thread) return;
     const update: Record<string, unknown> = {};
     for (const m of this.thread) update[m.id] = { mailboxIds: { [target]: true } };
     await jmap([["Email/set", { update }, "m"]]);
     this.go({ thread: null });
+  }
+
+  /** Gives the open thread's messages the label, or takes it away. */
+  private async setLabel(label: string, on: boolean): Promise<void> {
+    if (!this.thread) return;
+    const update: Record<string, unknown> = {};
+    for (const m of this.thread) update[m.id] = { [`keywords/${label}`]: on ? true : null };
+    await jmap([["Email/set", { update }, "l"]]);
+    void this.load(true);
+  }
+
+  /** "Report junk" (or "Not junk"): the thread moves, and the filter learns its senders. */
+  private async junk(junk: boolean): Promise<void> {
+    if (!this.thread) return;
+    const mine = this.person?.email.toLowerCase();
+    const theirs = this.thread.filter((m) => m.from?.[0]?.email?.toLowerCase() !== mine);
+    for (const m of theirs.length ? theirs : this.thread) {
+      await call("POST", `/mail/messages/${encodeURIComponent(m.id)}/junk`, { junk }).catch(() => undefined);
+    }
+    this.go({ thread: null });
+  }
+
+  /** The reply, carried into Compose (with what is written so far). */
+  private replyInCompose(last: Email): void {
+    const p = new URLSearchParams({ reply: last.id });
+    if (this.replyText.trim()) p.set("text", this.replyText);
+    navigate(`/mail/compose?${p}`);
   }
 
   private async destroy(): Promise<void> {
@@ -1627,7 +1890,10 @@ export class OrtusMailInbox extends LitElement {
         // The draft stays in Drafts to finish in Compose.
       } else {
         this.replyText = "";
+        this.replyOpen = false;
         this.replyNote = { error: false, text: t(this.localize, "replySent") };
+        // Answered: it leaves Needs you.
+        await jmap([["Email/set", { update: { [last.id]: { "keywords/$answered": true } } }, "a"]]).catch(() => undefined);
         void this.load(true);
       }
     } catch {

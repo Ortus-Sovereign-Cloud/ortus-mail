@@ -1,5 +1,6 @@
 // The mail app's client: the element the shell shows at /mail. It shows
-// the inbox or Compose by address, and the toast both can raise.
+// the inbox, with Compose over it at /mail/compose, and the toast both can
+// raise.
 import { LitElement, LocalizeController, css, customElement, html, nothing, state } from "ortus-kit";
 import "./addresses.js";
 import "./compose.js";
@@ -118,7 +119,10 @@ export class OrtusMailApp extends LitElement {
   }
 
   override render() {
-    const screen = this.path === "/mail/compose" ? html`<ortus-mail-compose></ortus-mail-compose>` : this.path.startsWith("/mail/reconnect/") ? html`<ortus-mail-reconnect></ortus-mail-reconnect>` : html`<ortus-mail-inbox></ortus-mail-inbox>`;
+    // Compose is a dialog over the inbox (board MailCompose).
+    const screen = this.path.startsWith("/mail/reconnect/")
+      ? html`<ortus-mail-reconnect></ortus-mail-reconnect>`
+      : html`<ortus-mail-inbox></ortus-mail-inbox>${this.path === "/mail/compose" ? html`<ortus-mail-compose></ortus-mail-compose>` : nothing}`;
     return html`
       ${screen}
       ${this.toast

@@ -1,6 +1,6 @@
-// Mail on a phone (390 px): one pane at a time. The folders are a strip
-// above the list, a thread fills the screen with a way back, and nothing
-// is wider than the screen.
+// Mail on a phone (390 px): one pane at a time. The folders (with More
+// folders) are a strip above the list, a thread fills the screen with a
+// way back, Compose fills the screen, and nothing is wider than it.
 import { expect, test, type Page } from "@playwright/test";
 import ar from "../src/locales/ar.js";
 import en from "../src/locales/en.js";
@@ -77,9 +77,38 @@ test("on a phone a thread with an attachment and the Arabic inbox fit the screen
   await page.screenshot({ path: "test-results/phone-inbox-ar.png" });
 });
 
-test("on a phone Compose and the mail admin screens fit the screen", async ({ page }) => {
-  await page.goto("/mail/compose");
-  await expect(page.locator("ortus-mail-compose").getByRole("button", { name: en.send, exact: true })).toBeVisible();
+test("on a phone the folders, Needs you and the Filter menu fit the screen, with targets to tap", async ({ page }) => {
+  await page.goto("/mail");
+  const nav = inbox(page).getByRole("navigation", { name: en.folders });
+  const more = nav.getByRole("button", { name: en.moreFolders });
+  await more.click();
+  await expect(nav.getByRole("button", { name: en.trash })).toBeAttached();
+  await fitsTheScreen(page);
+  for (const button of [nav.getByRole("button", { name: new RegExp(`^${en.needsYou}`) }), more, inbox(page).getByRole("button", { name: en.filter, exact: true })]) {
+    expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  }
+  await inbox(page).getByRole("button", { name: en.filter, exact: true }).click();
+  const menu = inbox(page).getByRole("menu", { name: en.filter });
+  await expect(menu).toBeVisible();
+  const box = (await menu.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(390);
+  await fitsTheScreen(page);
+  await nav.getByRole("button", { name: new RegExp(`^${en.needsYou}`) }).click();
+  await expect(inbox(page).getByRole("heading", { level: 1 })).toHaveText(en.needsYou);
+  await fitsTheScreen(page);
+  await page.screenshot({ path: "test-results/phone-needs-you.png" });
+});
+
+test("on a phone Compose fills the screen, and the mail admin screens fit it", async ({ page }) => {
+  await page.goto("/mail/compose?to=anna%40regional.example");
+  const dialog = page.locator("ortus-mail-compose").getByRole("dialog", { name: en.newMessage });
+  await expect(dialog.getByRole("button", { name: en.send, exact: true })).toBeVisible();
+  const box = (await dialog.boundingBox())!;
+  expect(box.width).toBeGreaterThanOrEqual(389);
+  for (const button of [dialog.getByRole("button", { name: en.closeKeepDraft }), dialog.getByRole("button", { name: en.bold }), dialog.getByRole("button", { name: en.removeRecipient.replace("{name}", "anna@regional.example") }), dialog.getByRole("button", { name: en.sendLater })]) {
+    expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  }
   await fitsTheScreen(page);
   await page.screenshot({ path: "test-results/phone-compose.png" });
   for (const path of ["/admin/addresses", "/admin/domains", "/admin/deliverability", "/admin/migrations"]) {
